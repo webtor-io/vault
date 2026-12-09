@@ -134,3 +134,40 @@ func TestWebseedRequestsCounted(t *testing.T) {
 		}
 	}
 }
+
+// Owner decision 09.12: the root's 404 names a resource that is in Vault, is
+// not being deleted and is not wholly stored, so a client asks for its file
+// next. Codes and bodies stay as they were.
+func TestWebseedPartial(t *testing.T) {
+	w, db, _ := storeWeb(t, "http://s3-cache.test")
+	for st := StatusQueuedForStoring; st <= StatusDeleteError; st++ {
+		seedFile(t, db, fmt.Sprintf("r%d", st), st, "/N/a", fmt.Sprintf("h%d", st), StatusStored)
+	}
+	seedFile(t, db, "none-stored", StatusStoring, "/N/a", "hn", StatusStoring)
+	h := w.router()
+	for _, c := range []struct {
+		id      string
+		code    int
+		partial string
+	}{
+		{"missing", http.StatusNotFound, ""},
+		{"r0", http.StatusNotFound, "1"}, // queued_for_storing
+		{"r1", http.StatusNotFound, "1"}, // storing
+		{"none-stored", http.StatusNotFound, "1"},
+		{"r3", http.StatusNotFound, "1"}, // store_error
+		{"r2", http.StatusOK, ""},        // stored
+		{"r4", http.StatusNotFound, ""},  // queued_for_deletion
+		{"r5", http.StatusNotFound, ""},  // deleting
+		{"r6", http.StatusNotFound, ""},  // delete_error
+	} {
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			r := hit(t, h, method, "/webseed/"+c.id+"/")
+			if r.Code != c.code || r.Body.Len() != 0 {
+				t.Errorf("%s %s: %d, body %q; want %d, no body", method, c.id, r.Code, r.Body, c.code)
+			}
+			if got := r.Header().Get("X-Vault-Partial"); got != c.partial {
+				t.Errorf("%s %s: X-Vault-Partial %q, want %q", method, c.id, got, c.partial)
+			}
+		}
+	}
+}
