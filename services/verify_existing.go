@@ -16,6 +16,7 @@ import (
 	"github.com/urfave/cli"
 	cs "github.com/webtor-io/common-services"
 	ra "github.com/webtor-io/rest-api/services"
+	"github.com/webtor-io/vault/services/links"
 	"github.com/webtor-io/vault/services/uploads"
 )
 
@@ -152,6 +153,11 @@ func RunVerifyExisting(ctx context.Context, pgCl *cs.PG, s3c *cs.S3Client, api *
 		r := &resources[ri]
 		if uploads.HomeHosted(r.ID) {
 			log.WithField("id", r.ID).Info("verify-existing: upload has no .torrent, nothing to verify against")
+			stats.Skipped++
+			continue
+		}
+		if links.Is(r.ID) {
+			log.WithField("id", r.ID).Info("verify-existing: a link has no .torrent, nothing to verify against")
 			stats.Skipped++
 			continue
 		}

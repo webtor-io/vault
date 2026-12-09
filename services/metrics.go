@@ -10,6 +10,7 @@ import (
 	log "github.com/sirupsen/logrus"
 	"github.com/urfave/cli"
 	cs "github.com/webtor-io/common-services"
+	"github.com/webtor-io/vault/services/links"
 )
 
 const (
@@ -45,6 +46,7 @@ type Metrics struct {
 	resourceCount      *prometheus.GaugeVec
 	resourceBytes      *prometheus.GaugeVec
 	resourceStored     *prometheus.GaugeVec
+	linkResources      *prometheus.GaugeVec
 	fileCount          *prometheus.GaugeVec
 	fileBytes          *prometheus.GaugeVec
 	fileStored         *prometheus.GaugeVec
@@ -83,6 +85,11 @@ func NewMetrics(c *cli.Context, pg *cs.PG) *Metrics {
 			Namespace: metricsNamespace,
 			Name:      "resources_stored_bytes_total",
 			Help:      "Bytes already uploaded to S3 (resource.stored_size) by status — storing label shows live progress.",
+		}, []string{"status"}),
+		linkResources: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Namespace: metricsNamespace,
+			Name:      "link_resources_total",
+			Help:      "Number of vault resources of the link class by status.",
 		}, []string{"status"}),
 
 		fileCount: prometheus.NewGaugeVec(prometheus.GaugeOpts{
@@ -149,7 +156,7 @@ func NewMetrics(c *cli.Context, pg *cs.PG) *Metrics {
 		}),
 	}
 	prometheus.MustRegister(
-		m.resourceCount, m.resourceBytes, m.resourceStored,
+		m.resourceCount, m.resourceBytes, m.resourceStored, m.linkResources,
 		m.fileCount, m.fileBytes, m.fileStored,
 		m.orphanCount, m.orphanBytes,
 		m.multipartInFlight, m.leaseHeld,
@@ -230,6 +237,20 @@ func orphanFiles(ctx context.Context, db *pg.DB) (orphanAggregate, error) {
 	return orphan, nil
 }
 
+// linkResourceCounts counts the resources of the link class by status.
+func linkResourceCounts(ctx context.Context, db *pg.DB) ([]statusAggregate, error) {
+	var rows []statusAggregate
+	if _, err := db.QueryContext(ctx, &rows, `
+		SELECT status, count(*) AS count
+		FROM resource
+		WHERE resource_id LIKE ?
+		GROUP BY status
+	`, links.Prefix+"%"); err != nil {
+		return nil, errors.Wrap(err, "link resource aggregate query failed")
+	}
+	return rows, nil
+}
+
 func (m *Metrics) doRefresh(ctx context.Context) error {
 	db := m.pg.Get()
 	if db == nil {
@@ -256,6 +277,15 @@ func (m *Metrics) doRefresh(ctx context.Context) error {
 		m.resourceCount.WithLabelValues(label).Set(float64(s.Count))
 		m.resourceBytes.WithLabelValues(label).Set(float64(s.TotalBytes))
 		m.resourceStored.WithLabelValues(label).Set(float64(s.StoredBytes))
+	}
+
+	linkStats, err := linkResourceCounts(ctx, db)
+	if err != nil {
+		return err
+	}
+	m.linkResources.Reset()
+	for _, s := range linkStats {
+		m.linkResources.WithLabelValues(Status(s.Status).String()).Set(float64(s.Count))
 	}
 
 	// Files grouped by status.

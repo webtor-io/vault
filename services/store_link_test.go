@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"testing"
 
@@ -96,5 +97,58 @@ func TestStore_LinkSameEdgesTwoObjects(t *testing.T) {
 	}
 	if n != 2 {
 		t.Errorf("%d file rows, want 2", n)
+	}
+}
+
+// verify-existing has nothing to verify a link against: it skips it without
+// calling rest-api and without counting an error.
+func TestVerifyExisting_SkipsLink(t *testing.T) {
+	files := twoFiles()
+	info, _, _ := buildTestTorrent(t, mib, files)
+	e := newStoreEnv(t, info, files)
+	noTorrent(e)
+	if err := storeAs(e, linkID); err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	e.src.apiCalls = nil
+	stats, err := RunVerifyExisting(context.Background(), e.w.pg, e.w.s3, e.w.api, "vault", VerifyExistingOptions{ResourceID: linkID})
+	if err != nil {
+		t.Fatalf("verify-existing: %v", err)
+	}
+	if stats.Resources != 1 || stats.Skipped != 1 || stats.Clean != 0 || stats.Errors != 0 {
+		t.Errorf("stats %+v, want 1 resource, skipped, neither clean nor an error", stats)
+	}
+	if len(e.src.apiCalls) != 0 {
+		t.Errorf("rest-api called: %v", e.src.apiCalls)
+	}
+}
+
+// The link gauge counts only the link class, by status.
+func TestLinkResourceCounts(t *testing.T) {
+	db := testDB(t)
+	for _, r := range []struct {
+		id string
+		st Status
+	}{
+		{linkID, StatusStored},
+		{linkID2, StatusStored},
+		{"a71016d62482aaaaaaaaaaaaaaaaaaaaaaaaaaaa", StatusStoreError},
+		{"0123456789abcdef0123456789abcdef01234567", StatusStored},
+		{"9c5db5752b7c0123456789abcdef0123456789ab", StatusStored},
+	} {
+		if _, err := db.Exec(`INSERT INTO resource (resource_id, status) VALUES (?, ?)`, r.id, r.st); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err := linkResourceCounts(context.Background(), db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]int64{}
+	for _, s := range rows {
+		got[Status(s.Status).String()] = s.Count
+	}
+	if want := map[string]int64{"stored": 2, "store_error": 1}; !maps.Equal(got, want) {
+		t.Errorf("link counts %v, want %v", got, want)
 	}
 }
