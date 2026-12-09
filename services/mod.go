@@ -35,6 +35,14 @@ const (
 	// modConcurrency bounds the PG connections the mod holds, below the
 	// pool's default 5: /webseed and the worker keep the rest.
 	modConcurrency = 2
+	// modClassConcurrency is lazymap's Concurrency of each class's cache:
+	// the loads of a class running at once, so its store calls. PG is not
+	// its bound: a load holds one of the modConcurrency slots over its two
+	// reads only, and loads past them wait for a slot within the load's 3 s.
+	// Above the slots for that reason: lazymap's queue is before the loader,
+	// with no deadline. 10, lazymap's default the mod ran with: one slow
+	// Pull (up to 3 s) does not stop the other ids of its class.
+	modClassConcurrency = 10
 )
 
 const (
@@ -99,9 +107,12 @@ type modError struct {
 func (e modError) Error() string { return e.outcome + ": " + e.err.Error() }
 
 type Mod struct {
-	w     *Web
-	ts    *TorrentStore
-	cache *lazymap.LazyMap[modDecision]
+	w  *Web
+	ts *TorrentStore
+	// caches is a decision cache per class: lazymap's Concurrency queues a
+	// cold id before its loader, so with one cache a wave of slow torrent
+	// Pulls held the links' decisions behind it.
+	caches map[string]*lazymap.LazyMap[modDecision]
 	// slots bounds the loads running at once. lazymap's Concurrency does
 	// not: a second caller of a key being loaded runs the loader itself,
 	// without a slot. It is held over the PG reads only (stored).
@@ -265,20 +276,29 @@ func newMod(w *Web, store *TorrentStore) *Mod {
 	return &Mod{
 		w:  w,
 		ts: store,
-		cache: lazymap.New[modDecision](&lazymap.Config{
-			Expire:      modTTL,
-			ErrorExpire: modErrorTTL,
-			StoreErrors: true,
-			Capacity:    modCapacity,
-		}),
+		caches: map[string]*lazymap.LazyMap[modDecision]{
+			"link":    newModCache(),
+			"torrent": newModCache(),
+		},
 		slots: make(chan struct{}, modConcurrency),
 	}
 }
 
-// decision is id's decision, cached by id alone: the path is checked against
-// the decision's files, so random paths cost no load.
+func newModCache() *lazymap.LazyMap[modDecision] {
+	return lazymap.New[modDecision](&lazymap.Config{
+		Concurrency: modClassConcurrency,
+		Expire:      modTTL,
+		ErrorExpire: modErrorTTL,
+		StoreErrors: true,
+		Capacity:    modCapacity,
+	})
+}
+
+// decision is id's decision, cached by id alone in its class's cache: the
+// path is checked against the decision's files, so random paths cost no load.
+// Only a link's or a torrent's id gets here (step 3).
 func (m *Mod) decision(id string) (modDecision, error) {
-	d, err := m.cache.Get(id, func() (modDecision, error) { return m.load(id) })
+	d, err := m.caches[modClass(id)].Get(id, func() (modDecision, error) { return m.load(id) })
 	if err != nil && !errors.As(err, &modError{}) {
 		log.WithError(err).WithField("id", id).Error("vault mod: decision failed")
 	}

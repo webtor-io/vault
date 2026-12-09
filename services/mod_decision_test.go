@@ -608,3 +608,47 @@ func TestModSlowStore(t *testing.T) {
 		t.Errorf("Pull called %d times, want %d", n, len(ids))
 	}
 }
+
+// P3 final review: a decision cache per class. Twelve cold torrents whose Pull
+// takes 1.5 s take every load of their class; a link asked right after them
+// answers within its verdict budget, not after the torrents' wave.
+func TestModClassCaches(t *testing.T) {
+	w, db, _ := storeWeb(t, "http://s3-cache.test")
+	ids := make([]string, 12)
+	for i := range ids {
+		ids[i] = modTorrentID()
+		seedFile(t, db, ids[i], 2, modTorrentPath, linkObjectKey(ids[i], modTorrentPath), 2)
+	}
+	link := modTestID()
+	seedFile(t, db, link, 2, modPath, linkObjectKey(link, modPath), 2)
+	f := &fakeVerdict{pullDelay: 1500 * time.Millisecond}
+	m := newMod(w, verdictStore(f))
+	got := make(chan string, len(ids))
+	for _, id := range ids {
+		go func() {
+			d, err := m.decision(id)
+			got <- modOutcome(d, err)
+		}()
+	}
+	for end := time.Now().Add(time.Second); f.np() < modClassConcurrency; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("%d Pulls running after 1s, want %d", f.np(), modClassConcurrency)
+		}
+	}
+	start := time.Now()
+	d, err := m.decision(link)
+	if o, el := modOutcome(d, err), time.Since(start); o != "location" || el >= modVerdictTimeout {
+		t.Errorf("link: %q after %v, want location within %v", o, el, modVerdictTimeout)
+	}
+	deadline := time.After(5 * time.Second)
+	for i := range ids {
+		select {
+		case o := <-got:
+			if o != "location" {
+				t.Errorf("torrent decision %d: %q, want location", i, o)
+			}
+		case <-deadline:
+			t.Fatalf("%d torrent decisions in 5s, want %d", i, len(ids))
+		}
+	}
+}
