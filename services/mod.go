@@ -19,12 +19,13 @@ import (
 	"github.com/webtor-io/lazymap"
 	ts "github.com/webtor-io/torrent-store/proto"
 	"github.com/webtor-io/vault/services/links"
+	"github.com/webtor-io/vault/services/uploads"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
-// The ~v mod of THP's chain: whether a link's Vault copy is served instead of
-// its source. Its numbers hold for links only (contract §2.8).
+// The ~v mod of THP's chain: whether a link's or a torrent's Vault copy is
+// served instead of its source.
 const (
 	modTTL            = 30 * time.Second
 	modErrorTTL       = 5 * time.Second
@@ -54,21 +55,36 @@ func RegisterModFlags(f []cli.Flag) []cli.Flag {
 
 var modOutcomes = []string{"location", "query", "off", "class", "none", "deleting", "not_stored", "refused", "no_verdict", "verdict_error", "db_error", "s3_error", "method", "bad_request"}
 
+var modClasses = []string{"link", "torrent", "other"}
+
 var modTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 	Namespace: metricsNamespace,
 	Name:      "mod_total",
 	Help:      "~v mod answers by outcome.",
-}, []string{"outcome"})
+}, []string{"class", "outcome"})
 
 var modSeconds = promauto.NewHistogramVec(prometheus.HistogramOpts{
 	Namespace: metricsNamespace,
 	Name:      "mod_seconds",
 	Help:      "Loads of a ~v mod decision (cache misses) by outcome.",
-}, []string{"outcome"})
+}, []string{"class", "outcome"})
+
+// modClass is the class the mod decides for: links and torrents; uploads
+// and anything else are "other" and answered 404 class. rest-api's
+// VaultCopies.For tests the same, so both sides agree on every id.
+func modClass(id string) string {
+	switch {
+	case links.Is(id):
+		return "link"
+	case len(id) == 40 && strings.Trim(id, "0123456789abcdef") == "" && !uploads.HomeHosted(id):
+		return "torrent"
+	}
+	return "other"
+}
 
 type modFile struct{ hash, location string }
 
-// modDecision is a link id's decision; files (path → file) only at location.
+// modDecision is an id's decision; files (path → file) only at location.
 type modDecision struct {
 	outcome string
 	files   map[string]modFile
@@ -137,52 +153,49 @@ func (m *Mod) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	src := r.Header.Get("X-Source-Url")
 	id := r.Header.Get("X-Info-Hash")
 	p := r.Header.Get("X-Path")
+	class := modClass(id)
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
-		m.reply(w, "method", http.StatusMethodNotAllowed)
+		m.reply(w, class, "method", http.StatusMethodNotAllowed)
 		return
 	}
 	if u, err := url.Parse(src); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		m.reply(w, "bad_request", http.StatusBadRequest)
+		m.reply(w, class, "bad_request", http.StatusBadRequest)
 		return
 	}
-	// Before the query step: an id of another class never gets a 302.
-	if !links.Is(id) {
-		m.reply(w, "class", http.StatusNotFound)
+	// Before the query step: an id of another class (an upload, upper case)
+	// never gets a 302.
+	if class == "other" {
+		m.reply(w, class, "class", http.StatusNotFound)
 		return
 	}
-	// A nested ~v: a link's name has no "/", so "~v/" comes only from
-	// nesting, and each level passed to the source would be a new request of
-	// THP to itself.
+	// A nested ~v: rest-api adds ~v to no path with "~", so "~v/" here comes
+	// only from nesting, and each level passed to the source would be a new
+	// request of THP to itself.
 	if strings.Contains(p, "~v/") || strings.Contains(p, "~v:") || strings.HasSuffix(p, "~v") {
-		m.reply(w, "bad_request", http.StatusBadRequest)
+		m.reply(w, class, "bad_request", http.StatusBadRequest)
 		return
 	}
 	if q := r.URL.Query(); q.Has("stats") || q.Has("warmup") || q.Has("done") {
-		m.redirect(w, "query", src)
+		m.redirect(w, class, "query", src)
 		return
 	}
 	if m.ts == nil {
-		m.redirect(w, "off", src)
+		m.redirect(w, class, "off", src)
 		return
 	}
 	d, err := m.decision(id)
-	switch o := modOutcome(d, err); o {
-	case "location":
-	case "verdict_error", "db_error", "s3_error":
-		m.reply(w, o, http.StatusFailedDependency)
-		return
-	default:
-		m.redirect(w, o, src)
+	if o := modOutcome(d, err); o != "location" {
+		m.pass(w, class, o, src)
 		return
 	}
 	f, ok := d.files[p]
 	if !ok {
-		m.redirect(w, "not_stored", src)
+		m.redirect(w, class, "not_stored", src)
 		return
 	}
 	if r.Method == http.MethodGet || m.w.s3CacheURL != "" {
-		m.redirect(w, "location", f.location)
+		m.redirect(w, class, "location", f.location)
 		return
 	}
 	// HEAD of a presigned copy: answered here, as /webseed does.
@@ -190,24 +203,35 @@ func (m *Mod) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if m.w.s3 != nil && m.w.bucket != "" {
 		err = m.w.headObject(r.Context(), w.Header(), f.hash)
 		if err == nil {
-			m.reply(w, "location", http.StatusOK)
+			m.reply(w, class, "location", http.StatusOK)
 			return
 		}
 		code = awsCode(err)
 	}
 	log.WithError(errors.Errorf("head: %s", code)).WithFields(log.Fields{"id": id, "outcome": "s3_error"}).Warn("vault mod: copy head failed")
-	m.reply(w, "s3_error", http.StatusFailedDependency)
+	m.pass(w, class, "s3_error", src)
+}
+
+// pass answers every outcome but location. A failure is a 424 for a link,
+// whose copy may be all that is left of it, and a 302 to the source for a
+// torrent: its seeder serves from disk or the swarm and asks Vault itself.
+func (m *Mod) pass(w http.ResponseWriter, class, outcome, src string) {
+	if class == "link" && (outcome == "verdict_error" || outcome == "db_error" || outcome == "s3_error") {
+		m.reply(w, class, outcome, http.StatusFailedDependency)
+		return
+	}
+	m.redirect(w, class, outcome, src)
 }
 
 // redirect is a 302 without the body http.Redirect writes.
-func (m *Mod) redirect(w http.ResponseWriter, outcome, loc string) {
+func (m *Mod) redirect(w http.ResponseWriter, class, outcome, loc string) {
 	w.Header().Set("Location", loc)
-	m.reply(w, outcome, http.StatusFound)
+	m.reply(w, class, outcome, http.StatusFound)
 }
 
 // reply never writes a body; only a HEAD's 200 keeps the copy's length. A 424
 // tells THP's page the verdict is unknown for now.
-func (m *Mod) reply(w http.ResponseWriter, outcome string, code int) {
+func (m *Mod) reply(w http.ResponseWriter, class, outcome string, code int) {
 	h := w.Header()
 	h.Set(modHeader, outcome)
 	if code == http.StatusFailedDependency {
@@ -218,12 +242,14 @@ func (m *Mod) reply(w http.ResponseWriter, outcome string, code int) {
 		h.Set("Content-Length", "0")
 	}
 	w.WriteHeader(code)
-	modTotal.WithLabelValues(outcome).Inc()
+	modTotal.WithLabelValues(class, outcome).Inc()
 }
 
 func newMod(w *Web, store *TorrentStore) *Mod {
-	for _, o := range modOutcomes {
-		modTotal.WithLabelValues(o)
+	for _, c := range modClasses {
+		for _, o := range modOutcomes {
+			modTotal.WithLabelValues(c, o)
+		}
 	}
 	return &Mod{
 		w:  w,
@@ -252,7 +278,7 @@ func (m *Mod) decision(id string) (modDecision, error) {
 func (m *Mod) load(id string) (modDecision, error) {
 	start := time.Now()
 	d, err := m.decide(id)
-	modSeconds.WithLabelValues(modOutcome(d, err)).Observe(time.Since(start).Seconds())
+	modSeconds.WithLabelValues(modClass(id), modOutcome(d, err)).Observe(time.Since(start).Seconds())
 	var e modError
 	if errors.As(err, &e) {
 		log.WithError(e.err).WithFields(log.Fields{"id": id, "outcome": e.outcome}).Warn("vault mod: no decision")
@@ -293,11 +319,24 @@ func (m *Mod) decide(id string) (modDecision, error) {
 	if len(stored) == 0 {
 		return modDecision{outcome: "not_stored"}, nil
 	}
+	call := "files"
+	if modClass(id) == "torrent" {
+		call = "pull"
+	}
 	cl, err := m.ts.Get()
 	if err == nil {
-		vctx, vcancel := context.WithTimeout(ctx, modVerdictTimeout)
-		_, err = cl.Files(vctx, &ts.FilesRequest{InfoHash: id, Caller: &ts.Caller{Internal: true}})
-		vcancel()
+		c := &ts.Caller{Internal: true}
+		if call == "pull" {
+			// Pull derives the payload fingerprint from the bytes; Files checks
+			// it in the store's cache only. On what is left of the load, not
+			// 1 s: the store loads a hash once, on its first caller's context,
+			// and a cancel would fail the seeder's Pull joined to it.
+			_, err = cl.Pull(ctx, &ts.PullRequest{InfoHash: id, Caller: c})
+		} else {
+			vctx, vcancel := context.WithTimeout(ctx, modVerdictTimeout)
+			_, err = cl.Files(vctx, &ts.FilesRequest{InfoHash: id, Caller: c})
+			vcancel()
+		}
 	}
 	// The store's message is left out: an Internal one is a descriptor's
 	// parse error and may carry the source's address.
@@ -308,7 +347,7 @@ func (m *Mod) decide(id string) (modDecision, error) {
 	case codes.NotFound:
 		return modDecision{outcome: "no_verdict"}, nil
 	default:
-		return modDecision{}, modError{"verdict_error", errors.Errorf("torrent-store files: %s", code)}
+		return modDecision{}, modError{"verdict_error", errors.Errorf("torrent-store %s: %s", call, code)}
 	}
 	files := make(map[string]modFile, len(stored))
 	for p, hash := range stored {

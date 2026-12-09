@@ -27,7 +27,8 @@ import (
 
 const (
 	modTorrent = "0123456789abcdef0123456789abcdef01234567"
-	modUpload  = "9c5db5752b7c0123456789abcdef0123456789ab"
+	modUpload  = "9c5db5752b7c0123456789abcdef0123456789ab" // kind 0
+	modUploadF = "9c5db5752b7cf123456789abcdef0123456789ab" // kind f
 )
 
 // modReq is a request as THP sends it to the mod: the file's name as the URL
@@ -52,20 +53,22 @@ func withHeader(r *http.Request, k, v string) *http.Request {
 }
 
 // modHit serves r and checks what every answer of the mod must hold: code,
-// X-Vault-Mod, one more vault_mod_total of the outcome, no body, Content-Length
-// 0 except on a HEAD's 200, Location only on a 302 (X-Source-Url unless the
-// copy's), Allow on a 405, the verdict headers on a 424.
+// X-Vault-Mod, one more vault_mod_total of the id's class and the outcome, no
+// body, Content-Length 0 except on a HEAD's 200, Location only on a 302
+// (X-Source-Url unless the copy's), Allow on a 405, the verdict headers on a
+// 424 and on nothing else.
 func modHit(t *testing.T, m *Mod, r *http.Request, code int, outcome string) *httptest.ResponseRecorder {
 	t.Helper()
-	before := testutil.ToFloat64(modTotal.WithLabelValues(outcome))
+	class := modClass(r.Header.Get("X-Info-Hash"))
+	before := testutil.ToFloat64(modTotal.WithLabelValues(class, outcome))
 	rec := httptest.NewRecorder()
 	m.ServeHTTP(rec, r)
 	h := rec.Header()
 	if rec.Code != code || h.Get(modHeader) != outcome {
 		t.Fatalf("%s %s: %d %s %q, want %d %q", r.Method, r.Header.Get("X-Path"), rec.Code, modHeader, h.Get(modHeader), code, outcome)
 	}
-	if d := testutil.ToFloat64(modTotal.WithLabelValues(outcome)) - before; d != 1 {
-		t.Errorf("vault_mod_total{%s} grew by %v, want 1", outcome, d)
+	if d := testutil.ToFloat64(modTotal.WithLabelValues(class, outcome)) - before; d != 1 {
+		t.Errorf("vault_mod_total{%s, %s} grew by %v, want 1", class, outcome, d)
 	}
 	if rec.Body.Len() != 0 {
 		t.Errorf("body %q, want none", rec.Body.String())
@@ -85,6 +88,9 @@ func modHit(t *testing.T, m *Mod, r *http.Request, code int, outcome string) *ht
 	}
 	if code == http.StatusFailedDependency && (h.Get("X-Link-Error") != "verdict" || h.Get("Retry-After") != "5") {
 		t.Errorf("X-Link-Error %q, Retry-After %q; want verdict, 5", h.Get("X-Link-Error"), h.Get("Retry-After"))
+	}
+	if code != http.StatusFailedDependency && (h.Get("X-Link-Error") != "" || h.Get("Retry-After") != "") {
+		t.Errorf("X-Link-Error %q, Retry-After %q on a %d", h.Get("X-Link-Error"), h.Get("Retry-After"), code)
 	}
 	return rec
 }
@@ -124,12 +130,36 @@ func modCtx(t *testing.T, args ...string) *cli.Context {
 	return cli.NewContext(app, set, nil)
 }
 
+// P3 Review Focus 5, contract P3 joint 1: word for word rest-api's
+// modClassVectors (services/vault_copies_test.go), the ids For gives ~v.
+// Change both or neither: an id rest-api gives ~v and the mod calls "other"
+// answers 404 to the viewer.
+func TestModClass(t *testing.T) {
+	for _, tc := range []struct{ name, id, class string }{
+		{"link", "a71016d624820123456789abcdef0123456789ab", "link"},
+		{"link upper case", "A71016D624820123456789ABCDEF0123456789AB", "other"},
+		{"upload kind 0", "9c5db5752b7c0123456789abcdef0123456789ab", "other"},
+		{"upload kind 1", "9c5db5752b7c1123456789abcdef0123456789ab", "other"},
+		{"upload kind f", "9c5db5752b7cf123456789abcdef0123456789ab", "other"},
+		{"torrent", "08ada5a7a6183aae1e09d831df6748d566095a10", "torrent"},
+		{"torrent upper case", "08ADA5A7A6183AAE1E09D831DF6748D566095A10", "other"},
+		{"39 chars", "08ada5a7a6183aae1e09d831df6748d566095a1", "other"},
+		{"v", "v", "other"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := modClass(tc.id); got != tc.class {
+				t.Errorf("modClass(%s) = %q, want %q", tc.id, got, tc.class)
+			}
+		})
+	}
+}
+
 func TestModSteps(t *testing.T) {
 	hook := logHook(t)
 	f := &fakeVerdict{}
 	m := newMod(&Web{pg: pgAt(t, "", "")}, verdictStore(f))
-	if n := testutil.CollectAndCount(modTotal); n != 14 {
-		t.Fatalf("%d vault_mod_total series, want 14", n)
+	if n := testutil.CollectAndCount(modTotal); n != 42 {
+		t.Fatalf("%d vault_mod_total series, want 42", n)
 	}
 	get := func(id, xpath, query string) *http.Request { return modReq(http.MethodGet, id, xpath, query) }
 	for _, tc := range []struct {
@@ -143,11 +173,15 @@ func TestModSteps(t *testing.T) {
 		{"no source", withHeader(get(linkID, modPath, ""), "X-Source-Url", ""), http.StatusBadRequest, "bad_request"},
 		{"relative source", withHeader(get(linkID, modPath, ""), "X-Source-Url", "/x"), http.StatusBadRequest, "bad_request"},
 		{"ftp source", withHeader(get(linkID, modPath, ""), "X-Source-Url", "ftp://thp.test/x"), http.StatusBadRequest, "bad_request"},
-		{"torrent", get(modTorrent, modPath, ""), http.StatusNotFound, "class"},
+		{"upload kind f", get(modUploadF, modPath, ""), http.StatusNotFound, "class"},
 		{"upload", get(modUpload, modPath, ""), http.StatusNotFound, "class"},
 		{"upper case", get(strings.ToUpper(linkID), modPath, ""), http.StatusNotFound, "class"},
+		{"torrent upper case", get(strings.ToUpper(modTorrent), modTorrentPath, ""), http.StatusNotFound, "class"},
 		{"first segment v", withHeader(get(linkID, modPath, ""), "X-Info-Hash", "v"), http.StatusNotFound, "class"},
-		{"torrent with stats", get(modTorrent, modPath, "stats=true"), http.StatusNotFound, "class"},
+		{"upload with stats", get(modUpload, modPath, "stats=true"), http.StatusNotFound, "class"},
+		{"torrent nested", get(modTorrent, "/d/x~v/x", ""), http.StatusBadRequest, "bad_request"},
+		{"torrent with stats", get(modTorrent, modTorrentPath, "stats=true"), http.StatusFound, "query"},
+		{"torrent no db", get(modTorrent, modTorrentPath, ""), http.StatusFound, "db_error"},
 		{"nested", get(linkID, "/x~v/x", ""), http.StatusBadRequest, "bad_request"},
 		{"nested extra", get(linkID, "/x~v:a/x", ""), http.StatusBadRequest, "bad_request"},
 		{"nested tail", get(linkID, "/x~v", ""), http.StatusBadRequest, "bad_request"},
@@ -159,18 +193,19 @@ func TestModSteps(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) { modHit(t, m, tc.r, tc.code, tc.outcome) })
 	}
-	if n := f.n(); n != 0 {
-		t.Errorf("Files called %d times, want 0", n)
+	if n, np := f.n(), f.np(); n != 0 || np != 0 {
+		t.Errorf("Files called %d times, Pull %d; want 0 and 0", n, np)
 	}
-	modLeaks(t, hook, modPath, "/x~v", "/a~vb")
+	modLeaks(t, hook, modPath, "/x~v", "/a~vb", "/d/")
 }
 
 func TestModOff(t *testing.T) {
 	hook := logHook(t)
 	m := newMod(&Web{pg: pgAt(t, "", "")}, nil)
 	modHit(t, m, modReq(http.MethodGet, linkID, modPath, ""), http.StatusFound, "off")
-	modHit(t, m, modReq(http.MethodGet, modTorrent, modPath, ""), http.StatusNotFound, "class")
-	modLeaks(t, hook, modPath)
+	modHit(t, m, modReq(http.MethodGet, modUpload, modPath, ""), http.StatusNotFound, "class")
+	modHit(t, m, modReq(http.MethodGet, modTorrent, modTorrentPath, ""), http.StatusFound, "off")
+	modLeaks(t, hook, modPath, "/d/")
 }
 
 func TestModAnswers(t *testing.T) {
@@ -210,24 +245,68 @@ func TestModAnswers(t *testing.T) {
 	modLeaks(t, hook, modPath, "b+c", "/c.mp4")
 }
 
+func TestModTorrentAnswers(t *testing.T) {
+	w, db, _ := storeWeb(t, "http://s3-cache.test")
+	w.s3 = nil // s3-cache mode needs no S3
+	hook := logHook(t)
+	id := modTorrentID()
+	key := linkObjectKey(id, modTorrentPath)
+	seedFile(t, db, id, 2, modTorrentPath, key, 2)
+	f := &fakeVerdict{}
+	m := newMod(w, verdictStore(f))
+	before := testutil.ToFloat64(modTotal.WithLabelValues("torrent", "location"))
+	for _, tc := range []struct {
+		name    string
+		r       *http.Request
+		outcome string
+		loc     string
+	}{
+		{"get", modReq(http.MethodGet, id, modTorrentPath, ""), "location", "http://s3-cache.test/" + key},
+		{"head", withHeader(modReq(http.MethodHead, id, modTorrentPath, ""), "Range", "bytes=0-0"), "location", "http://s3-cache.test/" + key},
+		{"other path", modReq(http.MethodGet, id, "/d/c.mkv", ""), "not_stored", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := modHit(t, m, tc.r, http.StatusFound, tc.outcome)
+			if loc := rec.Header().Get("Location"); tc.loc != "" && loc != tc.loc {
+				t.Errorf("Location %q, want %q", loc, tc.loc)
+			}
+		})
+	}
+	if n, np := f.n(), f.np(); n != 0 || np != 1 {
+		t.Errorf("Files called %d times, Pull %d; want 0 and 1", n, np)
+	}
+	if d := testutil.ToFloat64(modTotal.WithLabelValues("torrent", "location")) - before; d != 2 {
+		t.Errorf("vault_mod_total{torrent, location} grew by %v, want 2", d)
+	}
+	modLeaks(t, hook, "/d/")
+}
+
+// P3 Review Focus 2, contract P3 joint 3: a failure is a 424 for a link and a
+// 302 to the source (the seeder) for a torrent.
 func TestModFailures(t *testing.T) {
 	w, db, _ := storeWeb(t, "http://s3-cache.test")
 	hook := logHook(t)
-	id := modTestID()
+	id, tid := modTestID(), modTorrentID()
 	seedFile(t, db, id, 2, modPath, linkObjectKey(id, modPath), 2)
+	seedFile(t, db, tid, 2, modTorrentPath, linkObjectKey(tid, modTorrentPath), 2)
 	for _, tc := range []struct {
 		name    string
 		m       *Mod
+		r       *http.Request
+		code    int
 		outcome string
 	}{
-		{"store unavailable", newMod(w, verdictStore(&fakeVerdict{code: codes.Unavailable})), "verdict_error"},
-		{"PG not listening", newMod(&Web{pg: pgAt(t, "127.0.0.1", "1")}, verdictStore(&fakeVerdict{})), "db_error"},
+		{"store unavailable", newMod(w, verdictStore(&fakeVerdict{code: codes.Unavailable})), modReq(http.MethodGet, id, modPath, ""), http.StatusFailedDependency, "verdict_error"},
+		{"PG not listening", newMod(&Web{pg: pgAt(t, "127.0.0.1", "1")}, verdictStore(&fakeVerdict{})), modReq(http.MethodGet, id, modPath, ""), http.StatusFailedDependency, "db_error"},
+		{"torrent store unavailable", newMod(w, verdictStore(&fakeVerdict{pull: codes.Unavailable})), modReq(http.MethodGet, tid, modTorrentPath, ""), http.StatusFound, "verdict_error"},
+		{"torrent PG not listening", newMod(&Web{pg: pgAt(t, "127.0.0.1", "1")}, verdictStore(&fakeVerdict{})), modReq(http.MethodGet, tid, modTorrentPath, ""), http.StatusFound, "db_error"},
+		{"torrent no verdict", newMod(w, verdictStore(&fakeVerdict{pull: codes.NotFound})), modReq(http.MethodGet, tid, modTorrentPath, ""), http.StatusFound, "no_verdict"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			modHit(t, tc.m, modReq(http.MethodGet, id, modPath, ""), http.StatusFailedDependency, tc.outcome)
+			modHit(t, tc.m, tc.r, tc.code, tc.outcome)
 		})
 	}
-	modLeaks(t, hook, modPath)
+	modLeaks(t, hook, modPath, "/d/")
 }
 
 func TestModHeadPresign(t *testing.T) {
@@ -264,30 +343,64 @@ func TestModHeadPresign(t *testing.T) {
 		t.Errorf("Warn %q %v, want head: <code> with id and outcome s3_error", msg, e.Data)
 	}
 	modLeaks(t, hook, modPath, key, "X-Amz", "/vault/")
+
+	// A torrent: the same HEAD, and a failed one passes to the seeder.
+	hook.Reset()
+	tid := modTorrentID()
+	tkey := linkObjectKey(tid, modTorrentPath)
+	seedFile(t, db, tid, 2, modTorrentPath, tkey, 2)
+	s3.mu.Lock()
+	s3.objects[tkey] = []byte("0123456789")
+	s3.mu.Unlock()
+	if h := modHit(t, m, modReq(http.MethodHead, tid, modTorrentPath, ""), http.StatusOK, "location").Header(); h.Get("Content-Length") != "10" {
+		t.Errorf("torrent HEAD: Content-Length %q, want 10", h.Get("Content-Length"))
+	}
+	s3.mu.Lock()
+	delete(s3.objects, tkey)
+	s3.mu.Unlock()
+	modHit(t, m, modReq(http.MethodHead, tid, modTorrentPath, ""), http.StatusFound, "s3_error")
+	warns = modLog(hook, log.WarnLevel)
+	if len(warns) != 1 {
+		t.Fatalf("torrent: %d Warn lines, want 1", len(warns))
+	}
+	e = warns[0]
+	if msg := e.Data[log.ErrorKey].(error).Error(); !strings.HasPrefix(msg, "head: ") || e.Data["id"] != tid || e.Data["outcome"] != "s3_error" {
+		t.Errorf("torrent Warn %q %v, want head: <code> with id and outcome s3_error", msg, e.Data)
+	}
+	modLeaks(t, hook, "/d/", tkey, "X-Amz", "/vault/")
 }
 
 // Contract §9, joint 14: random paths of one id cost one load.
 func TestModOneLoadPerID(t *testing.T) {
 	w, db, _ := storeWeb(t, "http://s3-cache.test")
 	hook := logHook(t)
-	id := modTestID()
-	seedFile(t, db, id, 2, modPath, linkObjectKey(id, modPath), 2)
-	f := &fakeVerdict{}
-	m := newMod(w, verdictStore(f))
-	loads := func() (n uint64) {
-		for _, o := range modOutcomes {
-			n += modLoads(o)
-		}
-		return
+	for _, tc := range []struct {
+		class, id, path, paths string
+		calls                  func(*fakeVerdict) int
+	}{
+		{"link", modTestID(), modPath, "/r%d.mp4", (*fakeVerdict).n},
+		{"torrent", modTorrentID(), modTorrentPath, "/d/r%d.mkv", (*fakeVerdict).np},
+	} {
+		t.Run(tc.class, func(t *testing.T) {
+			seedFile(t, db, tc.id, 2, tc.path, linkObjectKey(tc.id, tc.path), 2)
+			f := &fakeVerdict{}
+			m := newMod(w, verdictStore(f))
+			loads := func() (n uint64) {
+				for _, o := range modOutcomes {
+					n += modLoads(tc.class, o)
+				}
+				return
+			}
+			before := loads()
+			for i := 0; i < 100; i++ {
+				modHit(t, m, modReq(http.MethodGet, tc.id, fmt.Sprintf(tc.paths, i), ""), http.StatusFound, "not_stored")
+			}
+			if d := loads() - before; d != 1 || tc.calls(f) != 1 {
+				t.Errorf("%d loads, the store called %d times; want 1 and 1", d, tc.calls(f))
+			}
+		})
 	}
-	before := loads()
-	for i := 0; i < 100; i++ {
-		modHit(t, m, modReq(http.MethodGet, id, fmt.Sprintf("/r%d.mp4", i), ""), http.StatusFound, "not_stored")
-	}
-	if d := loads() - before; d != 1 || f.n() != 1 {
-		t.Errorf("%d loads, Files called %d times; want 1 and 1", d, f.n())
-	}
-	modLeaks(t, hook, "/r1")
+	modLeaks(t, hook, "/r1", "/d/")
 }
 
 // Contract §9, joint 4: a client that leaves does not cache an error for the
@@ -323,28 +436,32 @@ func TestModLoaderOutlivesCaller(t *testing.T) {
 func TestModWirePath(t *testing.T) {
 	w, db, _ := storeWeb(t, "http://s3-cache.test")
 	hook := logHook(t)
-	id := modTestID()
-	p := "/Фильм, b+c #1;x.mp4"
-	seedFile(t, db, id, 2, p, linkObjectKey(id, p), 2)
 	srv := httptest.NewServer(newMod(w, verdictStore(&fakeVerdict{})))
 	defer srv.Close()
 	cl := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	req, err := http.NewRequest(http.MethodGet, srv.URL+"/x", nil)
-	if err != nil {
-		t.Fatal(err)
+	for _, tc := range []struct{ id, p string }{
+		{modTestID(), "/Фильм, b+c #1;x.mp4"},
+		{modTorrentID(), "/Сезон 1/Фильм, b+c #1;x.mkv"},
+	} {
+		id, p := tc.id, tc.p
+		seedFile(t, db, id, 2, p, linkObjectKey(id, p), 2)
+		req, err := http.NewRequest(http.MethodGet, srv.URL+"/x", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("X-Source-Url", "http://thp.test/"+id+"/x?token=T")
+		req.Header.Set("X-Info-Hash", id)
+		req.Header.Set("X-Path", p)
+		res, err := cl.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = res.Body.Close()
+		if loc := res.Header.Get("Location"); res.StatusCode != http.StatusFound || !strings.HasSuffix(loc, "/"+linkObjectKey(id, p)) {
+			t.Errorf("%s: %d %s %q, want 302 to the object of the path", modClass(id), res.StatusCode, modHeader, res.Header.Get(modHeader))
+		}
 	}
-	req.Header.Set("X-Source-Url", "http://thp.test/"+id+"/x?token=T")
-	req.Header.Set("X-Info-Hash", id)
-	req.Header.Set("X-Path", p)
-	res, err := cl.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = res.Body.Close()
-	if loc := res.Header.Get("Location"); res.StatusCode != http.StatusFound || !strings.HasSuffix(loc, "/"+linkObjectKey(id, p)) {
-		t.Errorf("%d %s %q, want 302 to the object of the path", res.StatusCode, modHeader, res.Header.Get(modHeader))
-	}
-	modLeaks(t, hook, "Фильм")
+	modLeaks(t, hook, "Фильм", "Сезон")
 }
 
 // Contract §9, joint 1: the mod's port is not gin's router.
@@ -392,9 +509,9 @@ func TestModListener(t *testing.T) {
 	if res, _ := do(http.MethodDelete, "/resource/"+linkID, linkID); res.StatusCode != http.StatusMethodNotAllowed || res.Header.Get(modHeader) != "method" {
 		t.Errorf("DELETE /resource/<link>: %d %q, want 405 method", res.StatusCode, res.Header.Get(modHeader))
 	}
-	res, body := do(http.MethodGet, "/resource/"+modTorrent, modTorrent)
+	res, body := do(http.MethodGet, "/resource/"+modUpload, modUpload)
 	if res.StatusCode != http.StatusNotFound || res.Header.Get(modHeader) != "class" || body != "" || strings.Contains(res.Header.Get("Content-Type"), "application/json") {
-		t.Errorf("GET /resource/<torrent>: %d %q %q %q, want 404 class, no body, not JSON", res.StatusCode, res.Header.Get(modHeader), body, res.Header.Get("Content-Type"))
+		t.Errorf("GET /resource/<upload>: %d %q %q %q, want 404 class, no body, not JSON", res.StatusCode, res.Header.Get(modHeader), body, res.Header.Get("Content-Type"))
 	}
 	if res, _ := do(http.MethodGet, "/swagger/index.html", linkID); res.StatusCode == http.StatusOK || res.Header.Get(modHeader) == "" {
 		t.Errorf("GET /swagger/index.html: %d %q, want no 200 and an outcome", res.StatusCode, res.Header.Get(modHeader))
