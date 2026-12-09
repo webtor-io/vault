@@ -569,3 +569,42 @@ func TestModLoadSlots(t *testing.T) {
 		t.Errorf("at most %d loads waited on PG at once, want 2", most)
 	}
 }
+
+// P3 Review Focus 3: a slow store holds no load slot. Six cold torrents whose
+// Pull takes 1.5 s all reach location within 2 s, none waits for a slot.
+func TestModSlowStore(t *testing.T) {
+	w, db, _ := storeWeb(t, "http://s3-cache.test")
+	ids := make([]string, 6)
+	for i := range ids {
+		ids[i] = modTorrentID()
+		seedFile(t, db, ids[i], 2, modTorrentPath, linkObjectKey(ids[i], modTorrentPath), 2)
+	}
+	f := &fakeVerdict{pullDelay: 1500 * time.Millisecond}
+	m := newMod(w, verdictStore(f))
+	type answer struct {
+		outcome string
+		el      time.Duration
+	}
+	got := make(chan answer, len(ids))
+	start := time.Now()
+	for _, id := range ids {
+		go func() {
+			d, err := m.decision(id)
+			got <- answer{modOutcome(d, err), time.Since(start)}
+		}()
+	}
+	deadline := time.After(5 * time.Second)
+	for i := range ids {
+		select {
+		case a := <-got:
+			if a.outcome != "location" || a.el > 2*time.Second {
+				t.Errorf("decision %d: %q after %v, want location within 2s", i, a.outcome, a.el)
+			}
+		case <-deadline:
+			t.Fatalf("%d decisions in 5s, want 6", i)
+		}
+	}
+	if n := f.np(); n != len(ids) {
+		t.Errorf("Pull called %d times, want %d", n, len(ids))
+	}
+}

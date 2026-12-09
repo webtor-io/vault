@@ -104,7 +104,7 @@ type Mod struct {
 	cache *lazymap.LazyMap[modDecision]
 	// slots bounds the loads running at once. lazymap's Concurrency does
 	// not: a second caller of a key being loaded runs the loader itself,
-	// without a slot.
+	// without a slot. It is held over the PG reads only (stored).
 	slots chan struct{}
 	addr  string
 	gs    *cs.GracefulServer
@@ -303,32 +303,9 @@ func (m *Mod) load(id string) (modDecision, error) {
 func (m *Mod) decide(id string) (modDecision, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), modLoadTimeout)
 	defer cancel()
-	select {
-	case m.slots <- struct{}{}:
-		defer func() { <-m.slots }()
-	case <-ctx.Done():
-		return modDecision{}, modError{"db_error", errors.Wrap(ctx.Err(), "waiting for a load slot")}
-	}
-	db := m.w.pg.Get()
-	if db == nil {
-		return modDecision{}, modError{"db_error", errors.New("DB not configured")}
-	}
-	res, err := ResourceGetByID(ctx, db, id)
-	if err != nil {
-		return modDecision{}, modError{"db_error", errors.Wrap(err, "failed to get resource")}
-	}
-	if res == nil {
-		return modDecision{outcome: "none"}, nil
-	}
-	if deletionPending(res.Status) {
-		return modDecision{outcome: "deleting"}, nil
-	}
-	stored, err := m.w.listStoredFiles(ctx, db, id)
-	if err != nil {
-		return modDecision{}, modError{"db_error", errors.Wrap(err, "failed to list stored files")}
-	}
-	if len(stored) == 0 {
-		return modDecision{outcome: "not_stored"}, nil
+	d, err := m.stored(ctx, id)
+	if err != nil || d.outcome != "location" {
+		return d, err
 	}
 	call := "files"
 	if modClass(id) == "torrent" {
@@ -359,6 +336,40 @@ func (m *Mod) decide(id string) (modDecision, error) {
 		return modDecision{outcome: "no_verdict"}, nil
 	default:
 		return modDecision{}, modError{"verdict_error", errors.Errorf("torrent-store %s: %s", call, code)}
+	}
+	return d, nil
+}
+
+// stored runs steps 7a–7c holding a load slot. The slot bounds the mod's PG
+// connections, so it is let go before torrent-store is asked: a slow store
+// would hold both slots and fail the decisions of either class with db_error.
+func (m *Mod) stored(ctx context.Context, id string) (modDecision, error) {
+	select {
+	case m.slots <- struct{}{}:
+		defer func() { <-m.slots }()
+	case <-ctx.Done():
+		return modDecision{}, modError{"db_error", errors.Wrap(ctx.Err(), "waiting for a load slot")}
+	}
+	db := m.w.pg.Get()
+	if db == nil {
+		return modDecision{}, modError{"db_error", errors.New("DB not configured")}
+	}
+	res, err := ResourceGetByID(ctx, db, id)
+	if err != nil {
+		return modDecision{}, modError{"db_error", errors.Wrap(err, "failed to get resource")}
+	}
+	if res == nil {
+		return modDecision{outcome: "none"}, nil
+	}
+	if deletionPending(res.Status) {
+		return modDecision{outcome: "deleting"}, nil
+	}
+	stored, err := m.w.listStoredFiles(ctx, db, id)
+	if err != nil {
+		return modDecision{}, modError{"db_error", errors.Wrap(err, "failed to list stored files")}
+	}
+	if len(stored) == 0 {
+		return modDecision{outcome: "not_stored"}, nil
 	}
 	return modDecision{outcome: "location", files: stored}, nil
 }
