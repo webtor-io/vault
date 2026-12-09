@@ -33,7 +33,8 @@ The `serve` command initializes all components in order: PG connection → migra
 |------|------|
 | `web.go` | Gin HTTP server, routing, Swagger UI, error-to-status-code mapping |
 | `resource.go` | PUT/GET/DELETE `/resource/{id}` handlers — queue storage or deletion (202 Accepted); `GET /resource/{id}/files` — a stored resource's uids and files, for the seeder after an upload's directory is evicted |
-| `webseed.go` | GET/HEAD `/webseed/{id}/{path}` — resolves `(id, path)` → S3 object hash; HEAD calls S3 directly, GET redirects to `${S3_CACHE_URL}/{hash}` if configured (single-tenant — bucket fixed in s3-cache config), else returns a presigned S3 URL |
+| `webseed.go` | GET/HEAD `/webseed/{id}/{path}` — resolves `(id, path)` → S3 object hash; HEAD calls S3 directly, GET redirects to `${S3_CACHE_URL}/{hash}` if configured (single-tenant — bucket fixed in s3-cache config), else returns a presigned S3 URL; a resource queued for deletion, deleting or delete_error answers 404 (deletionPending, shared with the ~v mod); counted in vault_webseed_requests_total{method,outcome} |
+| `pg_pool_metrics.go` | vault_pg_pool_{total,idle}_conns and vault_pg_pool_{hits,misses,timeouts}_total from go-pg PoolStats on scrape |
 | `models.go` | Data models (`Resource`, `File`, `ResourceFile`, `OperationLog`) and go-pg DB helpers |
 | `worker.go` | Background job processor — polls DB every 5s, downloads from REST API, multipart-uploads to S3, publishes NATS events |
 | `api.go` | Client for Webtor's external REST API with JWT auth — fetches torrent content lists and downloads file ranges |

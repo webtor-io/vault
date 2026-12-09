@@ -48,6 +48,7 @@ func serve(c *cli.Context) (err error) {
 	if err != nil {
 		return err
 	}
+	services.RegisterPGPoolMetrics(pg)
 
 	var svcs []cs.Servable
 

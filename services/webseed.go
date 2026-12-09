@@ -11,9 +11,23 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/go-pg/pg/v10"
 	"github.com/pkg/errors"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 )
 
 const presignTTL = 1 * time.Hour
+
+var webseedRequests = promauto.NewCounterVec(prometheus.CounterOpts{
+	Namespace: metricsNamespace,
+	Name:      "webseed_requests_total",
+	Help:      "/webseed answers by method and outcome.",
+}, []string{"method", "outcome"})
+
+// deletionPending is true for a resource queued for deletion, being deleted
+// or whose deletion failed. /webseed and the ~v mod serve nothing of it.
+func deletionPending(st Status) bool {
+	return st == StatusQueuedForDeletion || st == StatusDeleting || st == StatusDeleteError
+}
 
 // WebSeed handler — GET/HEAD /webseed/{id}/{path}
 // @Summary      Webseed proxy
@@ -27,6 +41,17 @@ const presignTTL = 1 * time.Hour
 // @Router       /webseed/{id}/{path} [get]
 // @Router       /webseed/{id}/{path} [head]
 func (s *Web) webSeed(c *gin.Context) {
+	outcome := "found"
+	defer func() {
+		if len(c.Errors) > 0 {
+			outcome = "error"
+		}
+		method := c.Request.Method
+		if method != http.MethodGet && method != http.MethodHead {
+			method = "other"
+		}
+		webseedRequests.WithLabelValues(method, outcome).Inc()
+	}()
 	if !s.validateWebSeedDependencies(c) {
 		return
 	}
@@ -41,6 +66,15 @@ func (s *Web) webSeed(c *gin.Context) {
 		return
 	}
 	if res == nil {
+		outcome = "not_found"
+		c.Status(http.StatusNotFound)
+		return
+	}
+	// A resource being deleted serves nothing: before, a per-file GET served
+	// it until the worker got to it. The seeder takes such a torrent from disk
+	// or the swarm; the ~v mod passes to the source.
+	if deletionPending(res.Status) {
+		outcome = "deleting"
 		c.Status(http.StatusNotFound)
 		return
 	}
@@ -49,6 +83,7 @@ func (s *Web) webSeed(c *gin.Context) {
 	// short-circuit availability checks. Stays gated on resource status.
 	if p == "" || p == "/" {
 		if res.Status != StatusStored {
+			outcome = "not_found"
 			c.Status(http.StatusNotFound)
 			return
 		}
@@ -66,6 +101,7 @@ func (s *Web) webSeed(c *gin.Context) {
 		return
 	}
 	if !ok {
+		outcome = "not_found"
 		c.Status(http.StatusNotFound)
 		return
 	}
