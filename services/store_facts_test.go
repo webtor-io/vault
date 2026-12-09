@@ -33,7 +33,7 @@ func ihLinks(e *storeEnv) map[string]string {
 	return linksOf(e, "ih")
 }
 
-func status(e *storeEnv) Status {
+func ihStatus(e *storeEnv) Status {
 	e.t.Helper()
 	r, err := ResourceGetByID(context.Background(), e.db, "ih")
 	if err != nil || r == nil {
@@ -66,7 +66,7 @@ func TestFacts_NoMiStores(t *testing.T) {
 		t.Fatalf("store: %v", err)
 	}
 	e.assertStored(files)
-	if s := status(e); s != StatusStored {
+	if s := ihStatus(e); s != StatusStored {
 		t.Fatalf("status %v", s)
 	}
 }
@@ -168,7 +168,7 @@ func TestFacts_List404KeepsStoredCopy(t *testing.T) {
 	e.src.gate = func(string) (int, string) { return http.StatusNotFound, `{"error":"not found infoHash=ih"}` }
 	err := e.store()
 	l := ihLinks(e)
-	s := status(e)
+	s := ihStatus(e)
 	t.Logf("store 2 err=%v links=%d status=%v objects=%d", err, len(l), s, len(e.s3.objects))
 	if err == nil || len(l) != 2 {
 		t.Errorf("404 listing: err=%v links=%d status=%v, want an error and both links kept", err, len(l), s)

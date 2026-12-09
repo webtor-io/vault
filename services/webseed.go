@@ -205,6 +205,27 @@ func (s *Web) lookupStoredFileHash(ctx context.Context, db *pg.DB, id, path stri
 	return rf.FileHash, true, nil
 }
 
+// listStoredFiles maps each path of id whose file is stored to the file's
+// hash: lookupStoredFileHash without the path condition.
+func (s *Web) listStoredFiles(ctx context.Context, db *pg.DB, id string) (map[string]string, error) {
+	var rfs []ResourceFile
+	err := db.Model(&rfs).
+		Context(ctx).
+		Relation("File").
+		Where("resource_file.resource_id = ?", id).
+		Select()
+	if err != nil {
+		return nil, err
+	}
+	files := map[string]string{}
+	for _, rf := range rfs {
+		if rf.File != nil && rf.File.Status == StatusStored {
+			files[rf.Path] = rf.FileHash
+		}
+	}
+	return files, nil
+}
+
 func (s *Web) presignGetObject(ctx context.Context, hash string) (string, error) {
 	s3cl := s.s3.Get()
 	// ResponseContentType keeps the raw-S3 fallback consistent with the
