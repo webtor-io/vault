@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -25,6 +26,7 @@ import (
 	"github.com/urfave/cli"
 	cs "github.com/webtor-io/common-services"
 	ra "github.com/webtor-io/rest-api/services"
+	"github.com/webtor-io/vault/services/links"
 	"github.com/webtor-io/vault/services/uploads"
 )
 
@@ -636,8 +638,8 @@ func (s *Worker) handleStore(ctx context.Context, db *pg.DB, id string) (err err
 	// /{infohash}/source.torrent — we reuse the auth tokens already
 	// embedded in the first file's export URL to avoid resigning JWTs.
 	var mi *metainfo.Info
-	// An upload has no .torrent to verify against.
-	if s.verifyIntegrity && !uploads.HomeHosted(id) {
+	// An upload and a link have no .torrent to verify against.
+	if s.verifyIntegrity && !uploads.HomeHosted(id) && !links.Is(id) {
 		ei, err := s.api.ExportResourceContent(ctx, cla, id, fileItems[0].ID)
 		if err != nil {
 			return errors.Wrap(err, "failed to export resource content for torrent fetch")
@@ -1245,8 +1247,12 @@ func (s *Worker) storeFile(ctx context.Context, cla *Claims, id string, item ra.
 		log.WithError(err).Error("initial flush progress failed")
 	}
 	log.WithField("url", redactURL(u)).Debug("export url")
-	hash, err = s.generateFileHash(ctx, item, ei)
-	if err != nil {
+	// A link's object is its own: an edge hash would link another ID's stored
+	// file of the same size without reading it, and anyone knows a public
+	// file's edges.
+	if links.Is(id) {
+		hash = linkObjectKey(id, item.PathStr)
+	} else if hash, err = s.generateFileHash(ctx, item, ei); err != nil {
 		return nil, errors.Wrap(err, "failed to generate file hash")
 	}
 	log.WithField("hash", hash).Debug("generated hash")
@@ -1855,6 +1861,13 @@ func (s *Worker) generateFileHash(ctx context.Context, item ra.ListItem, ei *ra.
 		}
 	}
 	return fmt.Sprintf("%x", h.Sum(nil)), nil
+}
+
+// linkObjectKey is the object key of a link's file: path is the rest-api's
+// ListItem.PathStr, with its leading "/".
+func linkObjectKey(id, path string) string {
+	h := sha256.Sum256([]byte("link\x00" + id + "\x00" + path))
+	return hex.EncodeToString(h[:])
 }
 
 // objectHasSize reports whether the object at key exists and holds size bytes.

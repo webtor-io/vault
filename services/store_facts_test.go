@@ -28,7 +28,7 @@ func noTorrent(e *storeEnv) {
 	e.w.api.url = h.URL
 }
 
-func links(e *storeEnv) map[string]string {
+func ihLinks(e *storeEnv) map[string]string {
 	e.t.Helper()
 	return linksOf(e, "ih")
 }
@@ -93,7 +93,7 @@ func TestFacts_NoMiCrossResourcePathSize(t *testing.T) {
 	if err := e.store(); err != nil {
 		t.Fatalf("store: %v", err)
 	}
-	if h := links(e)["/t"]; h != contentKey(files[0].bytes) {
+	if h := ihLinks(e)["/t"]; h != contentKey(files[0].bytes) {
 		t.Errorf("/t linked to %q (other=%v), want its own %q; opens=%v", h, h == "other", contentKey(files[0].bytes), e.src.opens)
 	}
 }
@@ -137,7 +137,7 @@ func TestFacts_RestoreAddsAndPrunes(t *testing.T) {
 	if err := e.store(); err != nil {
 		t.Fatalf("store 2: %v", err)
 	}
-	l := links(e)
+	l := ihLinks(e)
 	if len(l) != 2 || l["/t/a"] != contentKey(a.bytes) || l["/t/c"] != contentKey(c.bytes) {
 		t.Errorf("links %v", l)
 	}
@@ -167,7 +167,7 @@ func TestFacts_List404KeepsStoredCopy(t *testing.T) {
 	}
 	e.src.gate = func(string) (int, string) { return http.StatusNotFound, `{"error":"not found infoHash=ih"}` }
 	err := e.store()
-	l := links(e)
+	l := ihLinks(e)
 	s := status(e)
 	t.Logf("store 2 err=%v links=%d status=%v objects=%d", err, len(l), s, len(e.s3.objects))
 	if err == nil || len(l) != 2 {
@@ -207,7 +207,7 @@ func TestStore_List404OnSecondPageKeepsLinks(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "failed to list resource content") {
 		t.Fatalf("store 2: %v, want the listing failure", err)
 	}
-	if l := links(e); len(l) != 2 {
+	if l := ihLinks(e); len(l) != 2 {
 		t.Errorf("links %v, want both kept", l)
 	}
 	e.assertStored(files)
@@ -227,7 +227,7 @@ func TestStore_EmptyListingKeepsLinks(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "empty listing: nothing to store") {
 		t.Fatalf("store 2: %v, want the empty listing error", err)
 	}
-	if l := links(e); len(l) != 2 {
+	if l := ihLinks(e); len(l) != 2 {
 		t.Errorf("links %v, want both kept", l)
 	}
 	e.assertStored(files)
@@ -254,7 +254,7 @@ func TestStore_NoMiSameBytesDedupsByHash(t *testing.T) {
 	if err := e.store(); err != nil {
 		t.Fatalf("store: %v", err)
 	}
-	if h := links(e)["/t/a"]; h != key {
+	if h := ihLinks(e)["/t/a"]; h != key {
 		t.Errorf("/t/a linked to %q, want the shared %q", h, key)
 	}
 	if slices.Contains(e.src.opens, "a@0") { // the tail read for the hash opens a@<size-512000>
