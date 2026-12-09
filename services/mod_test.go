@@ -209,15 +209,20 @@ func TestModOff(t *testing.T) {
 	modLeaks(t, hook, modPath, "/d/")
 }
 
+// As in prod, S3 and S3_CACHE_URL are both set and the objects are in S3:
+// s3-cache answers and S3 is never asked (contract §1.7, M6).
 func TestModAnswers(t *testing.T) {
-	w, db, _ := storeWeb(t, "http://s3-cache.test")
-	w.s3 = nil // s3-cache mode needs no S3
+	w, db, s3 := storeWeb(t, "http://s3-cache.test")
 	hook := logHook(t)
 	const p2 = "/a, b+c.mp4"
 	id, id2 := modTestID(), modTestID()
 	key, key2 := linkObjectKey(id, modPath), linkObjectKey(id2, p2)
 	seedFile(t, db, id, 2, modPath, key, 2)
 	seedFile(t, db, id2, 2, p2, key2, 2)
+	s3.mu.Lock()
+	s3.objects[key], s3.objects[key2] = []byte("x"), []byte("x")
+	s3.mu.Unlock()
+	heads := s3.headCount()
 	f := &fakeVerdict{}
 	m := newMod(w, verdictStore(f))
 	fromHeader := modReq(http.MethodGet, id2, p2, "")
@@ -243,16 +248,22 @@ func TestModAnswers(t *testing.T) {
 	if n := f.n(); n != 2 {
 		t.Errorf("Files called %d times, want 2: one load per id", n)
 	}
+	if n := s3.headCount() - heads; n != 0 {
+		t.Errorf("%d HEADs in S3, want 0 in s3-cache mode", n)
+	}
 	modLeaks(t, hook, modPath, "b+c", "/c.mp4")
 }
 
 func TestModTorrentAnswers(t *testing.T) {
-	w, db, _ := storeWeb(t, "http://s3-cache.test")
-	w.s3 = nil // s3-cache mode needs no S3
+	w, db, s3 := storeWeb(t, "http://s3-cache.test")
 	hook := logHook(t)
 	id := modTorrentID()
 	key := linkObjectKey(id, modTorrentPath)
 	seedFile(t, db, id, 2, modTorrentPath, key, 2)
+	s3.mu.Lock()
+	s3.objects[key] = []byte("x")
+	s3.mu.Unlock()
+	heads := s3.headCount()
 	f := &fakeVerdict{}
 	m := newMod(w, verdictStore(f))
 	before := testutil.ToFloat64(modTotal.WithLabelValues("torrent", "location"))
@@ -278,6 +289,9 @@ func TestModTorrentAnswers(t *testing.T) {
 	}
 	if d := testutil.ToFloat64(modTotal.WithLabelValues("torrent", "location")) - before; d != 2 {
 		t.Errorf("vault_mod_total{torrent, location} grew by %v, want 2", d)
+	}
+	if n := s3.headCount() - heads; n != 0 {
+		t.Errorf("%d HEADs in S3, want 0 in s3-cache mode", n)
 	}
 	modLeaks(t, hook, "/d/")
 }
