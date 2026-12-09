@@ -21,6 +21,8 @@ func configureServe(c *cli.Command) {
 	c.Flags = services.RegisterWorkerFlags(c.Flags)
 	c.Flags = services.RegisterApiFlags(c.Flags)
 	c.Flags = services.RegisterMetricsFlags(c.Flags)
+	c.Flags = services.RegisterTorrentStoreFlags(c.Flags)
+	c.Flags = services.RegisterModFlags(c.Flags)
 	c.Flags = cs.RegisterNATSFlags(c.Flags)
 }
 
@@ -85,10 +87,22 @@ func serve(c *cli.Context) (err error) {
 	// Setting S3Client
 	s3c := cs.NewS3Client(c, cl)
 
+	// Setting TorrentStore: the verdict of the ~v mod
+	tsc := services.NewTorrentStore(c)
+	if tsc != nil {
+		defer tsc.Close()
+	}
+
 	// Setting Web
 	web := services.NewWeb(c, pg, s3c)
 	svcs = append(svcs, web)
 	defer web.Close()
+
+	// Setting thp's ~v mod on its own port (MOD_PORT); closed before web
+	if mod := services.NewMod(c, web, tsc); mod != nil {
+		svcs = append(svcs, mod)
+		defer mod.Close()
+	}
 
 	// Setting Webtor Rest API
 	api := services.NewApi(c, cl)

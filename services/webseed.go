@@ -107,7 +107,11 @@ func (s *Web) webSeed(c *gin.Context) {
 	}
 
 	if c.Request.Method == http.MethodHead {
-		s.handleHeadRequest(c, hash)
+		if err := s.headObject(c.Request.Context(), c.Writer.Header(), hash); err != nil {
+			_ = c.Error(err)
+			return
+		}
+		c.Status(http.StatusOK)
 		return
 	}
 
@@ -142,31 +146,31 @@ func normalizeContentType(ct *string) string {
 	return "application/octet-stream"
 }
 
-func (s *Web) handleHeadRequest(c *gin.Context, hash string) {
-	s3cl := s.s3.Get()
-	out, err := s3cl.HeadObjectWithContext(c.Request.Context(), &awss3.HeadObjectInput{
+// headObject sets the object's headers in h, only when its HEAD succeeds.
+// /webseed and the ~v mod answer a HEAD with them.
+func (s *Web) headObject(ctx context.Context, h http.Header, hash string) error {
+	out, err := s.s3.Get().HeadObjectWithContext(ctx, &awss3.HeadObjectInput{
 		Bucket: aws.String(s.bucket),
 		Key:    aws.String(hash),
 	})
 	if err != nil {
-		_ = c.Error(err)
-		return
+		return err
 	}
 	if out.ContentLength != nil {
-		c.Header("Content-Length", fmt.Sprintf("%d", *out.ContentLength))
+		h.Set("Content-Length", fmt.Sprintf("%d", *out.ContentLength))
 	}
 	// Content-Type is normalized and ETag/Last-Modified are exposed to match
 	// what s3-cache emits on GET: players key stream-resume on these
 	// validators.
-	c.Header("Content-Type", normalizeContentType(out.ContentType))
+	h.Set("Content-Type", normalizeContentType(out.ContentType))
 	if out.ETag != nil {
-		c.Header("ETag", *out.ETag)
+		h.Set("ETag", *out.ETag)
 	}
 	if out.LastModified != nil {
-		c.Header("Last-Modified", out.LastModified.UTC().Format(http.TimeFormat))
+		h.Set("Last-Modified", out.LastModified.UTC().Format(http.TimeFormat))
 	}
-	c.Header("Accept-Ranges", "bytes")
-	c.Status(http.StatusOK)
+	h.Set("Accept-Ranges", "bytes")
+	return nil
 }
 
 func (s *Web) validateWebSeedDependencies(c *gin.Context) bool {

@@ -25,7 +25,7 @@ Tests: `go test ./...`. The claim, shutdown, store and orphan-sweep tests need a
 
 **Entry point:** `main.go` → `configure.go` → `serve.go`
 
-The `serve` command initializes all components in order: PG connection → migrations → probe/pprof → S3 client → Web server → REST API client → NATS → Worker → EventHandler. All implement `cs.Servable` and are managed by `common-services.Serve`.
+The `serve` command initializes all components in order: PG connection → migrations → probe/pprof → S3 client → torrent-store client → Web server → `~v` mod (only with `MOD_PORT`) → REST API client → NATS → Worker → EventHandler. All implement `cs.Servable` and are managed by `common-services.Serve`.
 
 **`services/` package — all core logic lives here:**
 
@@ -34,6 +34,8 @@ The `serve` command initializes all components in order: PG connection → migra
 | `web.go` | Gin HTTP server, routing, Swagger UI, error-to-status-code mapping |
 | `resource.go` | PUT/GET/DELETE `/resource/{id}` handlers — queue storage or deletion (202 Accepted); `GET /resource/{id}/files` — a stored resource's uids and files, for the seeder after an upload's directory is evicted |
 | `webseed.go` | GET/HEAD `/webseed/{id}/{path}` — resolves `(id, path)` → S3 object hash; HEAD calls S3 directly, GET redirects to `${S3_CACHE_URL}/{hash}` if configured (single-tenant — bucket fixed in s3-cache config), else returns a presigned S3 URL; a resource queued for deletion, deleting or delete_error answers 404 (deletionPending, shared with the ~v mod); counted in vault_webseed_requests_total{method,outcome} |
+| `mod.go` | thp's `~v` mod on `MOD_PORT` (net/http, one handler): decides for a link's file per id — class, resource and deletion window, stored files, torrent-store `Files` verdict (1 s) — cached by lazymap (30 s, errors 5 s), at most 2 loads (PG connections) at once; 302 to the copy, 302 to `X-Source-Url`, 424 verdict on a failure; vault_mod_total, vault_mod_seconds |
+| `torrent_store.go` | gRPC client of torrent-store (copy of rest-api's), `Files` for the `~v` mod |
 | `pg_pool_metrics.go` | vault_pg_pool_{total,idle}_conns and vault_pg_pool_{hits,misses,timeouts}_total from go-pg PoolStats on scrape |
 | `models.go` | Data models (`Resource`, `File`, `ResourceFile`, `OperationLog`) and go-pg DB helpers |
 | `worker.go` | Background job processor — polls DB every 5s, downloads from REST API, multipart-uploads to S3, publishes NATS events |
@@ -66,6 +68,8 @@ All config via CLI flags or environment variables (urfave/cli). Key groups:
 - **PostgreSQL:** `PG_HOST`, `PG_PORT`, `PG_USER`, `PG_PASSWORD`, `PG_DB`
 - **S3:** `S3_ENDPOINT`/`AWS_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY`/`AWS_ACCESS_KEY_ID`, `S3_SECRET_KEY`/`AWS_SECRET_ACCESS_KEY`
 - **Worker:** `WORKERS` (default 10), `FRESH_WORKERS` (default 0: extra claim loops, lease owner `<host>#f<i>`, that take only new work — queued rows and first attempts a fresh loop was running when its pod stopped — so a new pledge does not wait behind retries), `AWS_UPLOAD_CONCURRENCY` (default 1), `AWS_UPLOAD_PART_SIZE` (default 50MB), `RESOURCE_ID` (debug single resource)
+- **Mod:** `MOD_PORT` (default 0: off) — the listener of thp's `~v` mod. Not `VAULT_MOD_PORT`: a Service named `vault-mod` sets that one to `tcp://…`
+- **torrent-store:** `TORRENT_STORE_SERVICE_HOST`, `TORRENT_STORE_SERVICE_PORT` (default 50051) — the verdict of the `~v` mod; unset, the mod passes every link to its source
 - **REST API:** `REST_API_SERVICE_HOST`, `REST_API_SERVICE_PORT`, `REST_API_SECURE`, `WEBTOR_API_KEY`, `WEBTOR_API_SECRET`
 - **NATS/Probe/Pprof:** registered via `common-services`
 

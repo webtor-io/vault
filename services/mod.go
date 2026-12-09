@@ -2,6 +2,11 @@ package services
 
 import (
 	"context"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go/aws/awserr"
@@ -9,8 +14,11 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	log "github.com/sirupsen/logrus"
+	"github.com/urfave/cli"
+	cs "github.com/webtor-io/common-services"
 	"github.com/webtor-io/lazymap"
 	ts "github.com/webtor-io/torrent-store/proto"
+	"github.com/webtor-io/vault/services/links"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -28,7 +36,29 @@ const (
 	modConcurrency = 2
 )
 
+const (
+	modPortFlag = "mod-port"
+	// modHeader names the outcome on every answer of the mod.
+	modHeader = "X-Vault-Mod"
+)
+
+// RegisterModFlags registers the mod's port. Not VAULT_MOD_PORT: a Service
+// named vault-mod sets that one to tcp://… for every pod of the namespace.
+func RegisterModFlags(f []cli.Flag) []cli.Flag {
+	return append(f, cli.IntFlag{
+		Name:   modPortFlag,
+		Usage:  "listening port of thp's ~v mod (0: off)",
+		EnvVar: "MOD_PORT",
+	})
+}
+
 var modOutcomes = []string{"location", "query", "off", "class", "none", "deleting", "not_stored", "refused", "no_verdict", "verdict_error", "db_error", "s3_error", "method", "bad_request"}
+
+var modTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+	Namespace: metricsNamespace,
+	Name:      "mod_total",
+	Help:      "~v mod answers by outcome.",
+}, []string{"outcome"})
 
 var modSeconds = promauto.NewHistogramVec(prometheus.HistogramOpts{
 	Namespace: metricsNamespace,
@@ -61,9 +91,140 @@ type Mod struct {
 	// not: a second caller of a key being loaded runs the loader itself,
 	// without a slot.
 	slots chan struct{}
+	addr  string
+	gs    *cs.GracefulServer
+}
+
+// NewMod is nil without MOD_PORT. Its one start line names what the mod does
+// with the dependencies it has.
+func NewMod(c *cli.Context, w *Web, store *TorrentStore) *Mod {
+	port := c.Int(modPortFlag)
+	if port == 0 {
+		log.Info("vault mod: off, MOD_PORT is not set")
+		return nil
+	}
+	m := newMod(w, store)
+	m.addr = fmt.Sprintf("%s:%d", w.host, port)
+	m.gs = cs.NewGracefulServer(cs.ShutdownTimeout(c))
+	switch {
+	case store == nil:
+		log.Infof("vault mod: on %s, copies off: TORRENT_STORE_SERVICE_HOST is not set", m.addr)
+	case w.s3CacheURL != "":
+		log.Infof("vault mod: on %s, copies through s3-cache", m.addr)
+	default:
+		log.Infof("vault mod: on %s, copies through presigned S3", m.addr)
+	}
+	return m
+}
+
+// Serve serves the mod alone on its port: no gin, so the work port's API is
+// not reachable through THP.
+func (m *Mod) Serve() error {
+	ln, err := net.Listen("tcp", m.addr)
+	if err != nil {
+		return errors.Wrap(err, "failed to listen for the ~v mod")
+	}
+	return m.gs.Serve(&http.Server{Handler: m}, ln)
+}
+
+func (m *Mod) Close() {
+	m.gs.Close()
+}
+
+// ServeHTTP runs contract §2.3 steps 1–10 in order. It reads THP's headers
+// only: the URL's path and Range play no part.
+func (m *Mod) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	src := r.Header.Get("X-Source-Url")
+	id := r.Header.Get("X-Info-Hash")
+	p := r.Header.Get("X-Path")
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		m.reply(w, "method", http.StatusMethodNotAllowed)
+		return
+	}
+	if u, err := url.Parse(src); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		m.reply(w, "bad_request", http.StatusBadRequest)
+		return
+	}
+	// Before the query step: an id of another class never gets a 302.
+	if !links.Is(id) {
+		m.reply(w, "class", http.StatusNotFound)
+		return
+	}
+	// A nested ~v: a link's name has no "/", so "~v/" comes only from
+	// nesting, and each level passed to the source would be a new request of
+	// THP to itself.
+	if strings.Contains(p, "~v/") || strings.Contains(p, "~v:") || strings.HasSuffix(p, "~v") {
+		m.reply(w, "bad_request", http.StatusBadRequest)
+		return
+	}
+	if q := r.URL.Query(); q.Has("stats") || q.Has("warmup") || q.Has("done") {
+		m.redirect(w, "query", src)
+		return
+	}
+	if m.ts == nil {
+		m.redirect(w, "off", src)
+		return
+	}
+	d, err := m.decision(id)
+	switch o := modOutcome(d, err); o {
+	case "location":
+	case "verdict_error", "db_error", "s3_error":
+		m.reply(w, o, http.StatusFailedDependency)
+		return
+	default:
+		m.redirect(w, o, src)
+		return
+	}
+	f, ok := d.files[p]
+	if !ok {
+		m.redirect(w, "not_stored", src)
+		return
+	}
+	if r.Method == http.MethodGet || m.w.s3CacheURL != "" {
+		m.redirect(w, "location", f.location)
+		return
+	}
+	// HEAD of a presigned copy: answered here, as /webseed does.
+	code := "S3 is not configured"
+	if m.w.s3 != nil && m.w.bucket != "" {
+		err = m.w.headObject(r.Context(), w.Header(), f.hash)
+		if err == nil {
+			m.reply(w, "location", http.StatusOK)
+			return
+		}
+		code = awsCode(err)
+	}
+	log.WithError(errors.Errorf("head: %s", code)).WithFields(log.Fields{"id": id, "outcome": "s3_error"}).Warn("vault mod: copy head failed")
+	m.reply(w, "s3_error", http.StatusFailedDependency)
+}
+
+// redirect is a 302 without the body http.Redirect writes.
+func (m *Mod) redirect(w http.ResponseWriter, outcome, loc string) {
+	w.Header().Set("Location", loc)
+	m.reply(w, outcome, http.StatusFound)
+}
+
+// reply never writes a body; only a HEAD's 200 keeps the copy's length. A 424
+// tells THP's page the verdict is unknown for now.
+func (m *Mod) reply(w http.ResponseWriter, outcome string, code int) {
+	h := w.Header()
+	h.Set(modHeader, outcome)
+	if code == http.StatusFailedDependency {
+		h.Set("X-Link-Error", "verdict")
+		h.Set("Retry-After", "5")
+	}
+	if code != http.StatusOK {
+		h.Set("Content-Length", "0")
+	}
+	w.WriteHeader(code)
+	modTotal.WithLabelValues(outcome).Inc()
 }
 
 func newMod(w *Web, store *TorrentStore) *Mod {
+	for _, o := range modOutcomes {
+		modTotal.WithLabelValues(o)
+	}
 	return &Mod{
 		w:  w,
 		ts: store,
