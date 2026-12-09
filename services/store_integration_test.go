@@ -48,9 +48,13 @@ type fakeS3 struct {
 	// noHeadLength answers HEADs without a Content-Length.
 	noHeadLength bool
 	failHead     map[string]bool // HEADs of these keys answer 500
-	objects      map[string][]byte
-	uploads      map[string]map[int64][]byte
-	n            int
+	// headDelay is how long a HEAD waits before it is answered; heads counts
+	// them.
+	headDelay time.Duration
+	heads     int
+	objects   map[string][]byte
+	uploads   map[string]map[int64][]byte
+	n         int
 }
 
 func newFakeS3() *fakeS3 {
@@ -62,6 +66,13 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	if r.Method == http.MethodDelete && !q.Has("uploadId") && f.afterDelete != nil {
 		defer f.afterDelete(key)
+	}
+	if r.Method == http.MethodHead {
+		f.mu.Lock()
+		f.heads++
+		d := f.headDelay
+		f.mu.Unlock()
+		time.Sleep(d)
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -159,6 +170,12 @@ func (f *fakeS3) object(key string) []byte {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.objects[key]
+}
+
+func (f *fakeS3) headCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.heads
 }
 
 // ---- fake rest-api + torrent-http-proxy ----

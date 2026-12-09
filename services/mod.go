@@ -82,15 +82,14 @@ func modClass(id string) string {
 	return "other"
 }
 
-type modFile struct{ hash, location string }
-
-// modDecision is an id's decision; files (path → file) only at location.
+// modDecision is an id's decision; files (path → object hash) only at
+// location. The copy's address is made per request.
 type modDecision struct {
 	outcome string
-	files   map[string]modFile
+	files   map[string]string
 }
 
-// modError is a failed decision: db_error, verdict_error or s3_error. err
+// modError is a failed decision: db_error or verdict_error. err
 // carries no address, path or object key.
 type modError struct {
 	outcome string
@@ -189,26 +188,38 @@ func (m *Mod) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		m.pass(w, class, o, src)
 		return
 	}
-	f, ok := d.files[p]
+	hash, ok := d.files[p]
 	if !ok {
 		m.redirect(w, class, "not_stored", src)
 		return
 	}
-	if r.Method == http.MethodGet || m.w.s3CacheURL != "" {
-		m.redirect(w, class, "location", f.location)
+	if m.w.s3CacheURL != "" {
+		m.redirect(w, class, "location", m.w.s3CacheURL+"/"+hash)
 		return
 	}
-	// HEAD of a presigned copy: answered here, as /webseed does.
-	code := "S3 is not configured"
+	// Presigned: one file per request, as /webseed does. Signing in the
+	// decision would HEAD every file of a torrent within the load's 3 s.
+	op, code := "presign", "S3 is not configured"
+	if r.Method == http.MethodHead {
+		op = "head"
+	}
 	if m.w.s3 != nil && m.w.bucket != "" {
-		err = m.w.headObject(r.Context(), w.Header(), f.hash)
-		if err == nil {
-			m.reply(w, class, "location", http.StatusOK)
-			return
+		if op == "head" {
+			if err = m.w.headObject(r.Context(), w.Header(), hash); err == nil {
+				m.reply(w, class, "location", http.StatusOK)
+				return
+			}
+		} else {
+			var loc string
+			if loc, err = m.w.presignGetObject(r.Context(), hash); err == nil {
+				m.redirect(w, class, "location", loc)
+				return
+			}
 		}
+		// Only the code: aws errors carry the object's address.
 		code = awsCode(err)
 	}
-	log.WithError(errors.Errorf("head: %s", code)).WithFields(log.Fields{"id": id, "outcome": "s3_error"}).Warn("vault mod: copy head failed")
+	log.WithError(errors.Errorf("%s: %s", op, code)).WithFields(log.Fields{"id": id, "outcome": "s3_error"}).Warn("vault mod: copy failed")
 	m.pass(w, class, "s3_error", src)
 }
 
@@ -286,7 +297,7 @@ func (m *Mod) load(id string) (modDecision, error) {
 	return d, err
 }
 
-// decide runs contract §2.3 steps 7a–7e in order, cheap ones first. It runs
+// decide runs contract §2.3 steps 7a–7d in order, cheap ones first. It runs
 // on its own context, not a request's: a client that leaves must not cache
 // an error for everyone waiting on the same id.
 func (m *Mod) decide(id string) (modDecision, error) {
@@ -349,23 +360,7 @@ func (m *Mod) decide(id string) (modDecision, error) {
 	default:
 		return modDecision{}, modError{"verdict_error", errors.Errorf("torrent-store %s: %s", call, code)}
 	}
-	files := make(map[string]modFile, len(stored))
-	for p, hash := range stored {
-		var loc string
-		switch {
-		case m.w.s3CacheURL != "":
-			loc = m.w.s3CacheURL + "/" + hash
-		case m.w.s3 == nil || m.w.bucket == "":
-			return modDecision{}, modError{"s3_error", errors.New("presign: S3 is not configured")}
-		default:
-			if loc, err = m.w.presignGetObject(ctx, hash); err != nil {
-				// Only the class: aws errors carry the object's address.
-				return modDecision{}, modError{"s3_error", errors.Errorf("presign: %s", awsCode(err))}
-			}
-		}
-		files[p] = modFile{hash, loc}
-	}
-	return modDecision{outcome: "location", files: files}, nil
+	return modDecision{outcome: "location", files: stored}, nil
 }
 
 // modOutcome is the outcome of a decision or of its error; an error the

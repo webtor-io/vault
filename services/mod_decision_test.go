@@ -8,7 +8,6 @@ import (
 	"flag"
 	"fmt"
 	"net"
-	"net/http"
 	"os"
 	"reflect"
 	"sort"
@@ -22,7 +21,6 @@ import (
 	log "github.com/sirupsen/logrus"
 	logtest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/urfave/cli"
-	cs "github.com/webtor-io/common-services"
 	ts "github.com/webtor-io/torrent-store/proto"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -204,7 +202,7 @@ func TestModDecisions(t *testing.T) {
 		seed    func(id, key string)
 		code    codes.Code
 		outcome string
-		files   func(key string) map[string]modFile
+		files   func(key string) map[string]string
 		err     bool
 		calls   int
 	}{
@@ -218,8 +216,8 @@ func TestModDecisions(t *testing.T) {
 		{name: "verdict unavailable", seed: func(id, key string) { seedFile(t, db, id, 2, modPath, key, 2) }, code: codes.Unavailable, outcome: "verdict_error", err: true, calls: 1},
 		{name: "verdict internal", seed: func(id, key string) { seedFile(t, db, id, 2, modPath, key, 2) }, code: codes.Internal, outcome: "verdict_error", err: true, calls: 1},
 		{name: "location", seed: func(id, key string) { seedFile(t, db, id, 2, modPath, key, 2) }, outcome: "location", calls: 1,
-			files: func(key string) map[string]modFile {
-				return map[string]modFile{modPath: {key, "http://s3-cache.test/" + key}}
+			files: func(key string) map[string]string {
+				return map[string]string{modPath: key}
 			}},
 		{name: "storing with stored file", seed: func(id, key string) { seedFile(t, db, id, 1, modPath, key, 2) }, outcome: "location", calls: 1},
 		{name: "store_error with stored file", seed: func(id, key string) { seedFile(t, db, id, 3, modPath, key, 2) }, outcome: "location", calls: 1},
@@ -227,8 +225,8 @@ func TestModDecisions(t *testing.T) {
 			seedFile(t, db, id, 2, modPath, key, 2)
 			seedFile(t, db, id, 2, "/c.mp4", "k2", 1)
 		}, outcome: "location", calls: 1,
-			files: func(key string) map[string]modFile {
-				return map[string]modFile{modPath: {key, "http://s3-cache.test/" + key}}
+			files: func(key string) map[string]string {
+				return map[string]string{modPath: key}
 			}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -335,54 +333,6 @@ func TestModDBDown(t *testing.T) {
 			if f.n() != 0 {
 				t.Errorf("Files called %d times, want 0", f.n())
 			}
-		})
-	}
-}
-
-func TestModPresign(t *testing.T) {
-	w, db, s3 := storeWeb(t, "")
-	w.pg.Get()
-	hook := logHook(t)
-	for _, tc := range []struct {
-		name    string
-		prep    func(key string)
-		outcome string
-		warns   int
-	}{
-		{"signed", func(key string) { s3.objects[key] = []byte("x") }, "location", 0},
-		{"object missing", func(string) {}, "s3_error", 1},
-		{"S3 down", func(string) {
-			w.s3 = cs.NewS3Client(testPGContext(t, "--aws-access-key-id=k", "--aws-secret-access-key=s", "--aws-region=de", "--aws-endpoint=http://127.0.0.1:1", "--aws-no-ssl"), http.DefaultClient)
-		}, "s3_error", 1},
-		{"no S3", func(string) { w.s3 = nil }, "s3_error", 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			id := modTestID()
-			key := linkObjectKey(id, modPath)
-			seedFile(t, db, id, 2, modPath, key, 2)
-			tc.prep(key)
-			m := newMod(w, verdictStore(&fakeVerdict{}))
-			hook.Reset()
-			d, err := m.decision(id)
-			if got := modOutcome(d, err); got != tc.outcome {
-				t.Fatalf("outcome %q (%v), want %q", got, err, tc.outcome)
-			}
-			if tc.outcome == "location" {
-				loc := d.files[modPath].location
-				if !strings.Contains(loc, "/vault/"+key+"?") || !strings.Contains(loc, "X-Amz-Signature=") {
-					t.Errorf("location %q is not a signed address of the object", loc)
-				}
-			}
-			warns := modWarns(hook)
-			if len(warns) != tc.warns {
-				t.Fatalf("%d Warn lines, want %d", len(warns), tc.warns)
-			}
-			if tc.warns == 1 {
-				if msg := warns[0].Data[log.ErrorKey].(error).Error(); !strings.HasPrefix(msg, "presign: ") {
-					t.Errorf("Warn error %q, want presign: <class>", msg)
-				}
-			}
-			logLeaks(t, hook, "/vault/", "X-Amz", key)
 		})
 	}
 }

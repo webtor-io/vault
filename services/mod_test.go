@@ -22,6 +22,7 @@ import (
 	log "github.com/sirupsen/logrus"
 	logtest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/urfave/cli"
+	cs "github.com/webtor-io/common-services"
 	"google.golang.org/grpc/codes"
 )
 
@@ -368,6 +369,110 @@ func TestModHeadPresign(t *testing.T) {
 		t.Errorf("torrent Warn %q %v, want head: <code> with id and outcome s3_error", msg, e.Data)
 	}
 	modLeaks(t, hook, "/d/", tkey, "X-Amz", "/vault/")
+}
+
+// Contract P3 §1.4: in presigned mode a GET's address is signed in the
+// request; a failure is a link's 424 and a torrent's 302 to the source, and
+// its Warn carries the aws code only.
+func TestModPresign(t *testing.T) {
+	w, db, s3 := storeWeb(t, "")
+	s3cl := w.s3
+	hook := logHook(t)
+	for _, g := range []struct {
+		class, path string
+		id          func() string
+		failed      int
+	}{
+		{"link", modPath, modTestID, http.StatusFailedDependency},
+		{"torrent", modTorrentPath, modTorrentID, http.StatusFound},
+	} {
+		t.Run(g.class, func(t *testing.T) {
+			for _, tc := range []struct {
+				name string
+				prep func(key string)
+				warn string // the Warn's error, "" for none; "presign: " a prefix
+			}{
+				{"signed", func(key string) {
+					s3.mu.Lock()
+					s3.objects[key] = []byte("x")
+					s3.mu.Unlock()
+				}, ""},
+				{"object missing", func(string) {}, "presign: "},
+				{"S3 down", func(string) {
+					w.s3 = cs.NewS3Client(testPGContext(t, "--aws-access-key-id=k", "--aws-secret-access-key=s", "--aws-region=de", "--aws-endpoint=http://127.0.0.1:1", "--aws-no-ssl"), http.DefaultClient)
+				}, "presign: "},
+				{"no S3", func(string) { w.s3 = nil }, "presign: S3 is not configured"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					w.s3 = s3cl // S3 down and no S3 change it
+					id := g.id()
+					key := linkObjectKey(id, g.path)
+					seedFile(t, db, id, 2, g.path, key, 2)
+					tc.prep(key)
+					m := newMod(w, verdictStore(&fakeVerdict{}))
+					hook.Reset()
+					code, outcome := http.StatusFound, "location"
+					if tc.warn != "" {
+						code, outcome = g.failed, "s3_error"
+					}
+					rec := modHit(t, m, modReq(http.MethodGet, id, g.path, ""), code, outcome)
+					if loc := rec.Header().Get("Location"); tc.warn == "" && (!strings.Contains(loc, "/vault/"+key+"?") || !strings.Contains(loc, "X-Amz-Signature=")) {
+						t.Errorf("Location is not a signed address of the object")
+					}
+					warns := modLog(hook, log.WarnLevel)
+					want := 0
+					if tc.warn != "" {
+						want = 1
+					}
+					if len(warns) != want {
+						t.Fatalf("%d Warn lines, want %d", len(warns), want)
+					}
+					if want == 1 {
+						e := warns[0]
+						msg := e.Data[log.ErrorKey].(error).Error()
+						if !strings.HasPrefix(msg, tc.warn) || (!strings.HasSuffix(tc.warn, " ") && msg != tc.warn) || e.Data["id"] != id || e.Data["outcome"] != "s3_error" {
+							t.Errorf("Warn %q %v, want %q… with id and outcome s3_error", msg, e.Data, tc.warn)
+						}
+					}
+					modLeaks(t, hook, g.path, key, "X-Amz", "/vault/")
+				})
+			}
+		})
+	}
+}
+
+// P3 Review Focus 4: a torrent of 200 stored files in presigned mode, 50 ms a
+// HEAD. A GET signs its own file, so one HEAD within a second, not 200 HEADs
+// in the load's 3 s.
+func TestModPresignManyFiles(t *testing.T) {
+	w, db, s3 := storeWeb(t, "")
+	hook := logHook(t)
+	id := modTorrentID()
+	for i := 0; i < 200; i++ {
+		p := fmt.Sprintf("/d/%03d.mkv", i)
+		key := linkObjectKey(id, p)
+		seedFile(t, db, id, 2, p, key, 2)
+		s3.mu.Lock()
+		s3.objects[key] = []byte("x")
+		s3.mu.Unlock()
+	}
+	s3.mu.Lock()
+	s3.headDelay = 50 * time.Millisecond
+	s3.mu.Unlock()
+	before := s3.headCount()
+	m := newMod(w, verdictStore(&fakeVerdict{}))
+	start := time.Now()
+	rec := modHit(t, m, modReq(http.MethodGet, id, "/d/007.mkv", ""), http.StatusFound, "location")
+	if el := time.Since(start); el > time.Second {
+		t.Errorf("answered in %v, want 1s at most", el)
+	}
+	if loc := rec.Header().Get("Location"); !strings.Contains(loc, "/vault/"+linkObjectKey(id, "/d/007.mkv")+"?") {
+		t.Errorf("Location is not the signed address of the file")
+	}
+	if n := s3.headCount() - before; n != 1 {
+		t.Errorf("%d HEADs in S3, want 1", n)
+	}
+	modLeaks(t, hook, "/d/", "X-Amz", "/vault/")
 }
 
 // Contract §9, joint 14: random paths of one id cost one load.
