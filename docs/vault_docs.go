@@ -257,6 +257,12 @@ const docTemplatevault = `{
                         "description": "Not Found",
                         "schema": {
                             "$ref": "#/definitions/services.ErrorResponse"
+                        },
+                        "headers": {
+                            "X-Vault-Partial": {
+                                "type": "string",
+                                "description": "1 on the root's 404 when the resource is in Vault, not being deleted and not wholly stored: some files may be, ask for the file"
+                            }
                         }
                     },
                     "500": {
@@ -297,6 +303,12 @@ const docTemplatevault = `{
                         "description": "Not Found",
                         "schema": {
                             "$ref": "#/definitions/services.ErrorResponse"
+                        },
+                        "headers": {
+                            "X-Vault-Partial": {
+                                "type": "string",
+                                "description": "1 on the root's 404 when the resource is in Vault, not being deleted and not wholly stored: some files may be, ask for the file"
+                            }
                         }
                     },
                     "500": {

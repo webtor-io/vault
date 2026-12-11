@@ -37,6 +37,7 @@ func deletionPending(st Status) bool {
 // @Param        path  path      string  true  "Path inside resource"
 // @Success      302
 // @Failure      404  {object}  ErrorResponse
+// @Header       404  {string}  X-Vault-Partial  "1 on the root's 404 when the resource is in Vault, not being deleted and not wholly stored: some files may be, ask for the file"
 // @Failure      500  {object}  ErrorResponse
 // @Router       /webseed/{id}/{path} [get]
 // @Router       /webseed/{id}/{path} [head]
@@ -83,6 +84,10 @@ func (s *Web) webSeed(c *gin.Context) {
 	// short-circuit availability checks. Stays gated on resource status.
 	if p == "" || p == "/" {
 		if res.Status != StatusStored {
+			// In Vault, not wholly stored: some files may be, so a client asks
+			// for its file next. The code stays 404: the seeder and rest-api
+			// read only the code.
+			c.Header("X-Vault-Partial", "1")
 			outcome = "not_found"
 			c.Status(http.StatusNotFound)
 			return

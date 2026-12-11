@@ -2,7 +2,7 @@ package services
 
 // A copy of rest-api services/torrent_store.go (74ff154) without rest-api's
 // metrics interceptor; nil without a host. The ~v mod asks it for a link's
-// verdict.
+// or a torrent's verdict.
 
 import (
 	"fmt"
