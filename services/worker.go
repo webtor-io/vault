@@ -41,6 +41,11 @@ const (
 	storeErrorBackoff = 30 * time.Minute
 )
 
+// downloadRetryBackoff times n is the wait before the n-th reconnect of a
+// broken download, or the n-th start over of a link that does not resume. A
+// variable for the tests.
+var downloadRetryBackoff = 5 * time.Second
+
 // resumableUploadWindow is how long a store that failed or was cut short keeps
 // its multipart upload for the retry. It matches the pledge's contract window:
 // web-ui reaps an unfinished pledge 7 days after funding.
@@ -671,6 +676,19 @@ func (s *Worker) handleStore(ctx context.Context, db *pg.DB, id string) (err err
 	type rfKey struct{ Hash, Path string }
 	expected := make(map[rfKey]struct{})
 
+	// A link whose source is not pinned to one version never resumes: a broken
+	// download or a retry starts the file over from byte 0 (linkResumable).
+	resume := true
+	var ls LinkSource
+	if links.Is(id) {
+		var lErr error
+		ls, lErr = s.api.LinkSource(ctx, cla, id)
+		if lErr != nil {
+			log.WithError(lErr).WithField("id", id).Warn("link source unknown, storing without resume")
+		}
+		resume = linkResumable(ls, lErr)
+	}
+
 	var totalStored int64
 	// prevFiles accumulates already-stored files in torrent global-offset
 	// order so that the next file's pieceVerifier can pull left-boundary
@@ -687,7 +705,11 @@ func (s *Worker) handleStore(ctx context.Context, db *pg.DB, id string) (err err
 		if mi != nil {
 			fileOff = fileOffsetInTorrent(mi, item.PathStr, item.Size)
 		}
-		f, err := s.storeFile(ctx, cla, id, item, totalStored, mi, prevFiles, src)
+		if !resume {
+			log.WithFields(log.Fields{"id": id, "path": item.PathStr, "kind": ls.Kind, "strong": ls.Strong}).
+				Info("link not pinned to a version: storing without resume")
+		}
+		f, err := s.storeFile(ctx, cla, id, item, totalStored, mi, prevFiles, src, resume)
 		if err != nil {
 			return errors.Wrap(err, "failed to store file")
 		}
@@ -1116,7 +1138,14 @@ func runPeriodicFlush(ctx context.Context, fn func()) context.CancelFunc {
 	return cancel
 }
 
-func (s *Worker) storeFile(ctx context.Context, cla *Claims, id string, item ra.ListItem, totalStored int64, mi *metainfo.Info, prevFiles []prevFileInfo, src sourceFetcher) (*File, error) {
+// startOverError is a broken download of a file that does not resume (resume
+// false): storeFile starts the file over from byte 0 in a new upload.
+type startOverError struct{ error }
+
+// storeFile uploads one file. Without resume, an upload left by an earlier
+// attempt is dropped and a break mid-file starts the file over, so the object
+// holds the bytes of one response.
+func (s *Worker) storeFile(ctx context.Context, cla *Claims, id string, item ra.ListItem, totalStored int64, mi *metainfo.Info, prevFiles []prevFileInfo, src sourceFetcher, resume bool) (*File, error) {
 
 	if s.bucket == "" {
 		return nil, errors.New("s3 bucket is not configured")
@@ -1329,12 +1358,18 @@ func (s *Worker) storeFile(ctx context.Context, cla *Claims, id string, item ra.
 		return f, nil
 	}
 
-	if f.UploadID != "" && f.PartSize != partSize {
+	// A retry or a restarted pod finds the upload of an earlier attempt: without
+	// resume its parts are dropped like those of another part size.
+	if f.UploadID != "" && (f.PartSize != partSize || !resume) {
+		msg := "part size changed, restarting upload"
+		if f.PartSize == partSize {
+			msg = "no resume: dropping the upload of an earlier attempt, starting over"
+		}
 		log.WithFields(log.Fields{
 			"hash":          hash,
 			"old_part_size": f.PartSize,
 			"new_part_size": partSize,
-		}).Info("part size changed, restarting upload")
+		}).Info(msg)
 		_, _ = s3Cl.AbortMultipartUploadWithContext(ctx, &awss3.AbortMultipartUploadInput{
 			Bucket:   aws.String(s.bucket),
 			Key:      aws.String(hash),
@@ -1348,20 +1383,26 @@ func (s *Worker) storeFile(ctx context.Context, cla *Claims, id string, item ra.
 		}
 	}
 
-	if f.UploadID == "" {
+	createUpload := func() error {
 		out, err := s3Cl.CreateMultipartUploadWithContext(ctx, &awss3.CreateMultipartUploadInput{
 			Bucket:      aws.String(s.bucket),
 			Key:         aws.String(hash),
 			ContentType: aws.String(contentTypeForPath(item.PathStr)),
 		})
 		if err != nil {
-			return nil, errors.Wrapf(err, "failed to create S3 multipart upload, bucket=%s, key=%s", s.bucket, hash)
+			return errors.Wrapf(err, "failed to create S3 multipart upload, bucket=%s, key=%s", s.bucket, hash)
 		}
 		f.UploadID = *out.UploadId
 		f.StoredSize = 0
 		f.PartSize = partSize
 		if _, err := db.Model(f).Context(ctx).Column("upload_id", "stored_size", "part_size").WherePK().Update(); err != nil {
-			return nil, errors.Wrap(err, "failed to update file with new upload_id")
+			return errors.Wrap(err, "failed to update file with new upload_id")
+		}
+		return nil
+	}
+	if f.UploadID == "" {
+		if err := createUpload(); err != nil {
+			return nil, err
 		}
 	}
 
@@ -1468,6 +1509,9 @@ func (s *Worker) storeFile(ctx context.Context, cla *Claims, id string, item ra.
 		data       []byte
 	}
 
+	// restarts counts the times a file without resume started over.
+	restarts := 0
+
 	// openDownload creates a new download stream from the current stored offset
 	// with a dynamic timeout based on remaining bytes.
 	openDownload := func() (io.ReadCloser, context.CancelFunc, error) {
@@ -1554,6 +1598,9 @@ func (s *Worker) storeFile(ctx context.Context, cla *Claims, id string, item ra.
 		streamErr := func() error {
 			r, dcancel, err := openDownload()
 			if err != nil {
+				if restarts > 0 {
+					return startOverError{err} // a failed reopen, as in the reconnects below
+				}
 				return err
 			}
 			defer func() {
@@ -1598,6 +1645,12 @@ func (s *Worker) storeFile(ctx context.Context, cla *Claims, id string, item ra.
 
 				buf := make([]byte, currentPartSize)
 				_, readErr := io.ReadFull(r, buf)
+				if readErr != nil && !resume {
+					// No Range request from `stored`: the rest could come from
+					// another version of the source. The caller starts over once
+					// the part uploads in flight have finished.
+					return startOverError{errors.Wrap(readErr, "failed to read part data from download stream")}
+				}
 				if readErr != nil {
 					// Connection dropped or timeout — retry download from current offset.
 					retried := false
@@ -1617,7 +1670,7 @@ func (s *Worker) storeFile(ctx context.Context, cla *Claims, id string, item ra.
 						}
 						select {
 						case <-ctx.Done():
-						case <-time.After(time.Duration(attempt) * 5 * time.Second):
+						case <-time.After(time.Duration(attempt) * downloadRetryBackoff):
 						}
 						if ctx.Err() != nil {
 							// Shutdown: 30 s of sleeps here outlasted the pod's grace
@@ -1681,6 +1734,31 @@ func (s *Worker) storeFile(ctx context.Context, cla *Claims, id string, item ra.
 		if ctx.Err() != nil {
 			// Cut short (shutdown, lost lease): the parts stay for resume.
 			return nil, ctx.Err()
+		}
+		if errors.As(err, new(startOverError)) {
+			// Every part upload of the attempt has finished: a new upload from
+			// byte 0, with the reconnects' budget and backoff. Only a link gets
+			// here, and a link has no verifier to bootstrap again.
+			if restarts >= maxDownloadRetries {
+				return nil, err
+			}
+			restarts++
+			log.WithError(err).WithFields(log.Fields{"resource_id": id, "key": hash, "attempt": restarts}).
+				Warn("download stream interrupted, starting the file over")
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(time.Duration(restarts) * downloadRetryBackoff):
+			}
+			abort()
+			if err := createUpload(); err != nil {
+				return nil, err
+			}
+			stored, partNumber = 0, 1
+			mu.Lock()
+			clear(completedPartsMap)
+			mu.Unlock()
+			continue
 		}
 		// The uploaded parts stay for a resume in every failure but one (a
 		// corrupt previous file, below): a bad piece's last byte is never in

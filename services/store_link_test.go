@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-pg/pg/v10"
 )
@@ -150,5 +152,167 @@ func TestLinkResourceCounts(t *testing.T) {
 	}
 	if want := map[string]int64{"stored": 2, "store_error": 1}; !maps.Equal(got, want) {
 		t.Errorf("link counts %v, want %v", got, want)
+	}
+}
+
+// fastRetries shortens the waits before a reconnect or a start over.
+func fastRetries(t *testing.T) {
+	old := downloadRetryBackoff
+	downloadRetryBackoff = time.Millisecond
+	t.Cleanup(func() { downloadRetryBackoff = old })
+}
+
+// A clip without a strong ETag may answer a Range request from another encode,
+// and a link has no piece hashes to catch the join: a break mid-file starts the
+// file over from byte 0, and the object holds one response's bytes. A pinned
+// source resumes at the stored offset as before.
+func TestStore_LinkBreakMidFile(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		link      map[string]any
+		wantOpens string
+	}{
+		{"clip without strong ETag starts over", map[string]any{"kind": "clip", "strong": false}, "a@0 a@0"},
+		{"direct resumes", map[string]any{"kind": "direct", "strong": false}, "a@0 a@5242880"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fastRetries(t)
+			v1 := pattern(10, 12*mib+345)
+			files := []testFile{{"a", v1}}
+			info, _, _ := buildTestTorrent(t, mib, files)
+			e := newStoreEnv(t, info, files)
+			noTorrent(e)
+			e.src.link = tc.link
+			// The first response breaks after 7 MiB, past part 1 = [0,5) MiB. An
+			// unpinned source answers the next request from another encode of the
+			// same size; a pinned one from the same bytes.
+			v2 := v1
+			if tc.link["kind"] == "clip" {
+				v2 = pattern(11, len(v1))
+			}
+			n := 0
+			e.src.mutate = func(name string, start, end int64, data []byte) {
+				if n++; n > 1 {
+					copy(data, v2[start:])
+				}
+			}
+			e.src.cut = func(name string, start, end int64) int {
+				if n == 1 {
+					return 7 * mib
+				}
+				return -1
+			}
+			if err := storeAs(e, linkID); err != nil {
+				t.Fatalf("store: %v", err)
+			}
+			if got := strings.Join(e.src.opens, " "); got != tc.wantOpens {
+				t.Errorf("streams %q, want %q", got, tc.wantOpens)
+			}
+			if got := e.s3.object(linkObjectKey(linkID, "/t")); !bytes.Equal(got, v2) {
+				t.Errorf("object: %d bytes, equal to the second response=%v, its first 5 MiB from the first=%v",
+					len(got), bytes.Equal(got, v2), len(got) > 5*mib && bytes.Equal(got[:5*mib], v1[:5*mib]))
+			}
+			if len(e.s3.uploads) != 0 {
+				t.Errorf("uploads left in flight: %d", len(e.s3.uploads))
+			}
+		})
+	}
+}
+
+// A retry, or a pod restarted mid-file, finds the parts of an earlier attempt:
+// a link not pinned to a version drops them and starts over from byte 0, a
+// pinned one resumes after them.
+func TestStore_LinkRetryWithStoredParts(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		link      map[string]any
+		wantOpens string
+	}{
+		{"clip without strong ETag starts over", map[string]any{"kind": "clip", "strong": false}, "a@0"},
+		{"lookup without link starts over", nil, "a@0"},
+		{"clip with strong ETag resumes", map[string]any{"kind": "clip", "strong": true}, "a@5242880"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v1 := pattern(12, 12*mib+345)
+			v2 := v1 // what the source serves now
+			if tc.wantOpens == "a@0" {
+				v2 = pattern(13, len(v1))
+			}
+			files := []testFile{{"a", v2}}
+			info, _, _ := buildTestTorrent(t, mib, files)
+			e := newStoreEnv(t, info, files)
+			noTorrent(e)
+			e.src.link = tc.link
+			key := linkObjectKey(linkID, "/t")
+			e.s3.uploads["u-old"] = map[int64][]byte{1: v1[:5*mib]}
+			if _, err := e.db.Exec(`INSERT INTO file (hash, status, upload_id, part_size, total_size, stored_size) VALUES (?, 1, 'u-old', ?, ?, ?)`, key, 5*mib, len(v1), 5*mib); err != nil {
+				t.Fatal(err)
+			}
+			if err := storeAs(e, linkID); err != nil {
+				t.Fatalf("store: %v", err)
+			}
+			if got := strings.Join(e.src.opens, " "); got != tc.wantOpens {
+				t.Errorf("streams %q, want %q", got, tc.wantOpens)
+			}
+			// Starting over aborts the earlier upload: left open, its row's
+			// upload_id is overwritten and no sweep finds it again.
+			if tc.wantOpens == "a@0" && e.s3.uploads["u-old"] != nil {
+				t.Errorf("the earlier attempt's upload u-old was not aborted")
+			}
+			if got := e.s3.object(key); !bytes.Equal(got, v2) {
+				t.Errorf("object: %d bytes, not the source's %d (its first 5 MiB from the earlier attempt=%v)",
+					len(got), len(v2), len(got) > 5*mib && bytes.Equal(got[:5*mib], v1[:5*mib]))
+			}
+		})
+	}
+}
+
+// A source that breaks every response is given up after three starts over: the
+// store fails and nothing is completed.
+func TestStore_LinkStartOverGivesUp(t *testing.T) {
+	fastRetries(t)
+	files := []testFile{{"a", pattern(14, 12*mib+345)}}
+	info, _, _ := buildTestTorrent(t, mib, files)
+	e := newStoreEnv(t, info, files)
+	noTorrent(e)
+	e.src.link = map[string]any{"kind": "clip", "strong": false}
+	e.src.cut = func(string, int64, int64) int { return 7 * mib }
+	if err := storeAs(e, linkID); err == nil {
+		t.Fatal("store succeeded")
+	}
+	if got := strings.Join(e.src.opens, " "); got != "a@0 a@0 a@0 a@0" {
+		t.Errorf("streams %q, want the first and three starts over", got)
+	}
+	if obj := e.s3.object(linkObjectKey(linkID, "/t")); obj != nil {
+		t.Errorf("an object of %d bytes was completed", len(obj))
+	}
+}
+
+// A reopen that fails after a start over counts as one more start over, as a
+// failed reconnect counts as one more attempt; it does not fail the store.
+func TestStore_LinkFailedReopenStartsOverAgain(t *testing.T) {
+	fastRetries(t)
+	v := pattern(15, 12*mib+345)
+	files := []testFile{{"a", v}}
+	info, _, _ := buildTestTorrent(t, mib, files)
+	e := newStoreEnv(t, info, files)
+	noTorrent(e)
+	e.src.link = map[string]any{"kind": "clip", "strong": false}
+	gets := 0
+	e.src.fail = func(string, int64, int64) bool { gets++; return gets == 2 }
+	e.src.cut = func(string, int64, int64) int {
+		if gets == 1 {
+			return 7 * mib
+		}
+		return -1
+	}
+	if err := storeAs(e, linkID); err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	if gets != 3 {
+		t.Errorf("%d GETs, want 3: broken, failed, whole", gets)
+	}
+	if !bytes.Equal(e.s3.object(linkObjectKey(linkID, "/t")), v) {
+		t.Error("object differs from the file")
 	}
 }
