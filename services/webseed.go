@@ -11,9 +11,23 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/go-pg/pg/v10"
 	"github.com/pkg/errors"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 )
 
 const presignTTL = 1 * time.Hour
+
+var webseedRequests = promauto.NewCounterVec(prometheus.CounterOpts{
+	Namespace: metricsNamespace,
+	Name:      "webseed_requests_total",
+	Help:      "/webseed answers by method and outcome.",
+}, []string{"method", "outcome"})
+
+// deletionPending is true for a resource queued for deletion, being deleted
+// or whose deletion failed. /webseed and the ~v mod serve nothing of it.
+func deletionPending(st Status) bool {
+	return st == StatusQueuedForDeletion || st == StatusDeleting || st == StatusDeleteError
+}
 
 // WebSeed handler — GET/HEAD /webseed/{id}/{path}
 // @Summary      Webseed proxy
@@ -27,6 +41,17 @@ const presignTTL = 1 * time.Hour
 // @Router       /webseed/{id}/{path} [get]
 // @Router       /webseed/{id}/{path} [head]
 func (s *Web) webSeed(c *gin.Context) {
+	outcome := "found"
+	defer func() {
+		if len(c.Errors) > 0 {
+			outcome = "error"
+		}
+		method := c.Request.Method
+		if method != http.MethodGet && method != http.MethodHead {
+			method = "other"
+		}
+		webseedRequests.WithLabelValues(method, outcome).Inc()
+	}()
 	if !s.validateWebSeedDependencies(c) {
 		return
 	}
@@ -41,6 +66,15 @@ func (s *Web) webSeed(c *gin.Context) {
 		return
 	}
 	if res == nil {
+		outcome = "not_found"
+		c.Status(http.StatusNotFound)
+		return
+	}
+	// A resource being deleted serves nothing: before, a per-file GET served
+	// it until the worker got to it. The seeder takes such a torrent from disk
+	// or the swarm; the ~v mod passes to the source.
+	if deletionPending(res.Status) {
+		outcome = "deleting"
 		c.Status(http.StatusNotFound)
 		return
 	}
@@ -49,6 +83,7 @@ func (s *Web) webSeed(c *gin.Context) {
 	// short-circuit availability checks. Stays gated on resource status.
 	if p == "" || p == "/" {
 		if res.Status != StatusStored {
+			outcome = "not_found"
 			c.Status(http.StatusNotFound)
 			return
 		}
@@ -66,12 +101,17 @@ func (s *Web) webSeed(c *gin.Context) {
 		return
 	}
 	if !ok {
+		outcome = "not_found"
 		c.Status(http.StatusNotFound)
 		return
 	}
 
 	if c.Request.Method == http.MethodHead {
-		s.handleHeadRequest(c, hash)
+		if err := s.headObject(c.Request.Context(), c.Writer.Header(), hash); err != nil {
+			_ = c.Error(err)
+			return
+		}
+		c.Status(http.StatusOK)
 		return
 	}
 
@@ -106,31 +146,31 @@ func normalizeContentType(ct *string) string {
 	return "application/octet-stream"
 }
 
-func (s *Web) handleHeadRequest(c *gin.Context, hash string) {
-	s3cl := s.s3.Get()
-	out, err := s3cl.HeadObjectWithContext(c.Request.Context(), &awss3.HeadObjectInput{
+// headObject sets the object's headers in h, only when its HEAD succeeds.
+// /webseed and the ~v mod answer a HEAD with them.
+func (s *Web) headObject(ctx context.Context, h http.Header, hash string) error {
+	out, err := s.s3.Get().HeadObjectWithContext(ctx, &awss3.HeadObjectInput{
 		Bucket: aws.String(s.bucket),
 		Key:    aws.String(hash),
 	})
 	if err != nil {
-		_ = c.Error(err)
-		return
+		return err
 	}
 	if out.ContentLength != nil {
-		c.Header("Content-Length", fmt.Sprintf("%d", *out.ContentLength))
+		h.Set("Content-Length", fmt.Sprintf("%d", *out.ContentLength))
 	}
 	// Content-Type is normalized and ETag/Last-Modified are exposed to match
 	// what s3-cache emits on GET: players key stream-resume on these
 	// validators.
-	c.Header("Content-Type", normalizeContentType(out.ContentType))
+	h.Set("Content-Type", normalizeContentType(out.ContentType))
 	if out.ETag != nil {
-		c.Header("ETag", *out.ETag)
+		h.Set("ETag", *out.ETag)
 	}
 	if out.LastModified != nil {
-		c.Header("Last-Modified", out.LastModified.UTC().Format(http.TimeFormat))
+		h.Set("Last-Modified", out.LastModified.UTC().Format(http.TimeFormat))
 	}
-	c.Header("Accept-Ranges", "bytes")
-	c.Status(http.StatusOK)
+	h.Set("Accept-Ranges", "bytes")
+	return nil
 }
 
 func (s *Web) validateWebSeedDependencies(c *gin.Context) bool {
@@ -167,6 +207,27 @@ func (s *Web) lookupStoredFileHash(ctx context.Context, db *pg.DB, id, path stri
 		return "", false, nil
 	}
 	return rf.FileHash, true, nil
+}
+
+// listStoredFiles maps each path of id whose file is stored to the file's
+// hash: lookupStoredFileHash without the path condition.
+func (s *Web) listStoredFiles(ctx context.Context, db *pg.DB, id string) (map[string]string, error) {
+	var rfs []ResourceFile
+	err := db.Model(&rfs).
+		Context(ctx).
+		Relation("File").
+		Where("resource_file.resource_id = ?", id).
+		Select()
+	if err != nil {
+		return nil, err
+	}
+	files := map[string]string{}
+	for _, rf := range rfs {
+		if rf.File != nil && rf.File.Status == StatusStored {
+			files[rf.Path] = rf.FileHash
+		}
+	}
+	return files, nil
 }
 
 func (s *Web) presignGetObject(ctx context.Context, hash string) (string, error) {

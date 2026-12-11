@@ -25,7 +25,7 @@ Tests: `go test ./...`. The claim, shutdown, store and orphan-sweep tests need a
 
 **Entry point:** `main.go` → `configure.go` → `serve.go`
 
-The `serve` command initializes all components in order: PG connection → migrations → probe/pprof → S3 client → Web server → REST API client → NATS → Worker → EventHandler. All implement `cs.Servable` and are managed by `common-services.Serve`.
+The `serve` command initializes all components in order: PG connection → migrations → probe/pprof → S3 client → torrent-store client → Web server → `~v` mod (only with `MOD_PORT`) → REST API client → NATS → Worker → EventHandler. All implement `cs.Servable` and are managed by `common-services.Serve`.
 
 **`services/` package — all core logic lives here:**
 
@@ -33,7 +33,10 @@ The `serve` command initializes all components in order: PG connection → migra
 |------|------|
 | `web.go` | Gin HTTP server, routing, Swagger UI, error-to-status-code mapping |
 | `resource.go` | PUT/GET/DELETE `/resource/{id}` handlers — queue storage or deletion (202 Accepted); `GET /resource/{id}/files` — a stored resource's uids and files, for the seeder after an upload's directory is evicted |
-| `webseed.go` | GET/HEAD `/webseed/{id}/{path}` — resolves `(id, path)` → S3 object hash; HEAD calls S3 directly, GET redirects to `${S3_CACHE_URL}/{hash}` if configured (single-tenant — bucket fixed in s3-cache config), else returns a presigned S3 URL |
+| `webseed.go` | GET/HEAD `/webseed/{id}/{path}` — resolves `(id, path)` → S3 object hash; HEAD calls S3 directly, GET redirects to `${S3_CACHE_URL}/{hash}` if configured (single-tenant — bucket fixed in s3-cache config), else returns a presigned S3 URL; a resource queued for deletion, deleting or delete_error answers 404 (deletionPending, shared with the ~v mod); counted in vault_webseed_requests_total{method,outcome} |
+| `mod.go` | thp's `~v` mod on `MOD_PORT` (net/http, one handler): decides for a link's file per id — class, resource and deletion window, stored files, torrent-store `Files` verdict (1 s) — cached by lazymap (30 s, errors 5 s), at most 2 loads (PG connections) at once; 302 to the copy, 302 to `X-Source-Url`, 424 verdict on a failure; vault_mod_total, vault_mod_seconds |
+| `torrent_store.go` | gRPC client of torrent-store (copy of rest-api's), `Files` for the `~v` mod |
+| `pg_pool_metrics.go` | vault_pg_pool_{total,idle}_conns and vault_pg_pool_{hits,misses,timeouts}_total from go-pg PoolStats on scrape |
 | `models.go` | Data models (`Resource`, `File`, `ResourceFile`, `OperationLog`) and go-pg DB helpers |
 | `worker.go` | Background job processor — polls DB every 5s, downloads from REST API, multipart-uploads to S3, publishes NATS events |
 | `api.go` | Client for Webtor's external REST API with JWT auth — fetches torrent content lists and downloads file ranges |
@@ -49,6 +52,8 @@ The `serve` command initializes all components in order: PG connection → migra
 
 **Orphans and resumable uploads.** A `file` row is linked to its resource (`resource_file`) only when its upload completes, so a store that failed or was cut short leaves its row unlinked, `storing`, with the `upload_id` its retry resumes from. Two sweeps remove unlinked rows and their S3 objects/uploads: `sweepOrphanFiles` after every `handleDelete` (rows idle over the 2-minute lease) and the `vault gc` CronJob (`--gc-grace-period`, 4 h in prod). Both skip a resumable upload — `storing`, non-empty `upload_id`, touched within `resumableUploadWindow` (7 days) — through one predicate, `notResumable`, which the `vault_orphan_*` metrics share. Before, they aborted it and the retry re-uploaded from byte 0 (2026-11-16: 57 files, ~645 GB in 12 h). The 7 days match the pledge's contract window (web-ui reaps an unfinished pledge 7 days after funding). The cost: a resource deleted mid-upload leaves its partial upload in S3 for 7 days after the row's last activity, until the next sweep or the daily gc run aborts it, whether or not the bucket has a lifecycle rule. A completed but unlinked object (a crash or lease loss between `CompleteMultipartUpload` and the link transaction, or a short object) still has its `upload_id` and is kept the same way, at full size. Stored-but-unlinked rows, `storing` rows without an upload, `deleting` rows and uploads idle past the window are swept as before.
 
+**Links** (resource ids of the link class `a71016d62482…`, `services/links`): no `.torrent` check, like uploads; the object key is `sha256("link\0" ‖ id ‖ "\0" ‖ path)` instead of the edge hash, so a link's copy is never shared with another id and never linked to another id's stored file. Torrents and uploads keep the edge hash (owner's decision 06.11). verify-existing skips them; vault_link_resources_total{status} counts them on each metrics refresh.
+
 ## Database
 
 PostgreSQL with auto-migrations via `go-pg/migrations`. Migration files in `migrations/` (9 migrations).
@@ -63,6 +68,8 @@ All config via CLI flags or environment variables (urfave/cli). Key groups:
 - **PostgreSQL:** `PG_HOST`, `PG_PORT`, `PG_USER`, `PG_PASSWORD`, `PG_DB`
 - **S3:** `S3_ENDPOINT`/`AWS_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY`/`AWS_ACCESS_KEY_ID`, `S3_SECRET_KEY`/`AWS_SECRET_ACCESS_KEY`
 - **Worker:** `WORKERS` (default 10), `FRESH_WORKERS` (default 0: extra claim loops, lease owner `<host>#f<i>`, that take only new work — queued rows and first attempts a fresh loop was running when its pod stopped — so a new pledge does not wait behind retries), `AWS_UPLOAD_CONCURRENCY` (default 1), `AWS_UPLOAD_PART_SIZE` (default 50MB), `RESOURCE_ID` (debug single resource)
+- **Mod:** `MOD_PORT` (default 0: off) — the listener of thp's `~v` mod. Not `VAULT_MOD_PORT`: a Service named `vault-mod` sets that one to `tcp://…`
+- **torrent-store:** `TORRENT_STORE_SERVICE_HOST`, `TORRENT_STORE_SERVICE_PORT` (default 50051) — the verdict of the `~v` mod; unset, the mod passes every link to its source
 - **REST API:** `REST_API_SERVICE_HOST`, `REST_API_SERVICE_PORT`, `REST_API_SECURE`, `WEBTOR_API_KEY`, `WEBTOR_API_SECRET`
 - **NATS/Probe/Pprof:** registered via `common-services`
 

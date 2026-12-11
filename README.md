@@ -26,6 +26,8 @@ Swagger UI: http://localhost:8080/swagger/index.html
 - Web: `WEB_HOST` (default: empty), `WEB_PORT` (default: 8080)
 - Postgres: `PG_HOST`, `PG_PORT`, `PG_USER`, `PG_PASSWORD`, `PG_DB`
 - S3: `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`
+- Mod: `MOD_PORT` (default 0: off) — the listener of thp's `~v` mod. Not `VAULT_MOD_PORT`: a Service named `vault-mod` sets that one to `tcp://…`
+- torrent-store: `TORRENT_STORE_SERVICE_HOST`, `TORRENT_STORE_SERVICE_PORT` (default 50051) — the verdict of the `~v` mod; unset, the mod passes every link to its source
 
 More flags (health/pprof/metrics, etc.) are provided by common-services.
 
@@ -37,6 +39,7 @@ More flags (health/pprof/metrics, etc.) are provided by common-services.
 - GET `/resource/{id}/files` — a stored resource's pledgers' uids and stored files (path, size), one per path; 404 unless stored
 - DELETE `/resource/{id}` — queue delete or cancel queued store
 - GET/HEAD `/webseed/{id}/{path}` — serve stored file with Range support
+- `MOD_PORT`, any path — thp's `~v` mod (GET/HEAD with thp's `X-Source-Url`, `X-Info-Hash`, `X-Path`): 302 to a link's stored copy, 302 to `X-Source-Url` to pass to the source, 424 `X-Link-Error: verdict` on a failure; `X-Vault-Mod` names the outcome. Not gin: the work port's API is not reachable through thp
 
 ## License
 
