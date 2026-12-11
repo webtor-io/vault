@@ -33,7 +33,7 @@ More flags (health/pprof/metrics, etc.) are provided by common-services.
 
 ## Links and resume
 
-A broken download resumes from the stored offset. A link resource (id `a71016d62482…`) resumes only when rest-api's `GET /resource/{id}` tells a source pinned to one version (`link.kind` `direct`, or `link.strong`). Otherwise — a clip without a strong ETag, or a failed lookup — every break and every retry starts the file over from byte 0 in a new upload (up to 3 starts over per attempt), so the stored copy is one response's bytes, never two encodes joined.
+A broken download resumes from the stored offset. A link resource (id `a71016d62482…`) resumes only when rest-api's `GET /resource/{id}` tells a source pinned to one version (`link.kind` `direct`, or `link.strong`). Otherwise — a clip without a strong ETag, or a failed lookup — every break and every retry starts the file over from byte 0 in a new upload (up to 3 starts over per attempt), so Vault never joins two of its own reads. One read is not proof of one version: below Vault, thp may resume a broken upstream inside it and link-seeder builds it from 4 MiB chunks of the source, and keeping those to one version is link-seeder's (its edge check against the link's `fp`).
 
 ## API (short)
 

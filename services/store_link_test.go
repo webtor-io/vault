@@ -254,6 +254,11 @@ func TestStore_LinkRetryWithStoredParts(t *testing.T) {
 			if got := strings.Join(e.src.opens, " "); got != tc.wantOpens {
 				t.Errorf("streams %q, want %q", got, tc.wantOpens)
 			}
+			// Starting over aborts the earlier upload: left open, its row's
+			// upload_id is overwritten and no sweep finds it again.
+			if tc.wantOpens == "a@0" && e.s3.uploads["u-old"] != nil {
+				t.Errorf("the earlier attempt's upload u-old was not aborted")
+			}
 			if got := e.s3.object(key); !bytes.Equal(got, v2) {
 				t.Errorf("object: %d bytes, not the source's %d (its first 5 MiB from the earlier attempt=%v)",
 					len(got), len(v2), len(got) > 5*mib && bytes.Equal(got[:5*mib], v1[:5*mib]))
