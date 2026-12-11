@@ -172,6 +172,11 @@ type fakeTorrent struct {
 	mutate func(name string, start, end int64, data []byte)
 	// fail answers one GET of a file with 500 when it returns true.
 	fail func(name string, start, end int64) bool
+	// cut, run after mutate, ends one GET of a file after n bytes, as a
+	// dropped connection does, when it returns n >= 0.
+	cut func(name string, start, end int64) int
+	// link is GET /resource/<id>'s "link" (rest-api's LinkInfo); nil omits it.
+	link map[string]any
 	// gate answers list and export by the token's uid; status 0 lets the
 	// call through.
 	gate     func(uid string) (status int, body string)
@@ -237,6 +242,12 @@ func (ft *fakeTorrent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		u := "http://" + r.Host + "/" + ft.infohash + "/" + p[3] + "?token=t"
 		_ = json.NewEncoder(w).Encode(map[string]any{"exports": map[string]any{"download": map[string]any{"url": u}}})
+	case p[0] == "resource" && len(p) == 2:
+		resp := map[string]any{"id": p[1]}
+		if ft.link != nil {
+			resp["link"] = ft.link
+		}
+		_ = json.NewEncoder(w).Encode(resp)
 	case len(p) == 2 && p[1] == "source.torrent":
 		mi := metainfo.MetaInfo{InfoBytes: bencode.MustMarshal(ft.info)}
 		_ = mi.Write(w)
@@ -272,6 +283,11 @@ func (ft *fakeTorrent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if ft.mutate != nil {
 			ft.mutate(name, start, end, out)
+		}
+		if ft.cut != nil {
+			if n := ft.cut(name, start, end); n >= 0 && n < len(out) {
+				out = out[:n]
+			}
 		}
 		ft.mu.Unlock()
 		w.WriteHeader(http.StatusPartialContent)

@@ -123,3 +123,55 @@ func TestMakeTorrentHTTPProxyRequestPathPrefix(t *testing.T) {
 		})
 	}
 }
+
+// A link resumes only when rest-api tells a source pinned to one version; any
+// other answer, or none, starts a broken download over.
+func TestLinkResumable(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   bool
+		// wantErr: the source is unknown, logged as such
+		wantErr bool
+	}{
+		{"direct, Last-Modified", 200, `{"id":"x","link":{"kind":"direct","host":"h","strong":false}}`, true, false},
+		{"direct, strong ETag", 200, `{"link":{"kind":"direct","strong":true}}`, true, false},
+		{"clip, strong ETag", 200, `{"link":{"kind":"clip","strong":true}}`, true, false},
+		{"clip, no strong ETag", 200, `{"link":{"kind":"clip","strong":false}}`, false, false},
+		{"clip, strong missing", 200, `{"link":{"kind":"clip"}}`, false, false},
+		{"unknown kind", 200, `{"link":{"kind":"page","strong":false}}`, false, false},
+		{"empty kind", 200, `{"link":{"strong":false}}`, false, false},
+		{"no link field", 200, `{"id":"x","multi_file":false}`, false, true},
+		{"null link", 200, `{"link":null}`, false, true},
+		{"not found", 404, `{"error":"not found"}`, false, true},
+		{"refused", 403, `{"error":"x","code":"link_door"}`, false, true},
+		{"server error", 500, `{"error":"x"}`, false, true},
+		{"not json", 200, `<html>`, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var path, method string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				path, method = r.URL.Path, r.Method
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			a := &Api{url: srv.URL, cl: srv.Client(), prepareRequest: func(r *http.Request, _ *Claims) (*http.Request, error) { return r, nil }}
+			l, err := a.LinkSource(context.Background(), &Claims{Role: "vault"}, "a71016d624820123456789abcdef0123456789ab")
+			if got := linkResumable(l, err); got != tc.want {
+				t.Errorf("linkResumable(%+v, %v) = %v, want %v", l, err, got, tc.want)
+			}
+			if (err != nil) != tc.wantErr {
+				t.Errorf("err = %v, want an error: %v", err, tc.wantErr)
+			}
+			if path != "/resource/a71016d624820123456789abcdef0123456789ab" || method != http.MethodGet {
+				t.Errorf("asked %s %s, want GET /resource/<id>", method, path)
+			}
+		})
+	}
+	// A lookup that failed is never resumable, whatever it decoded.
+	if linkResumable(LinkSource{Kind: "direct", Strong: true}, errors.New("timeout")) {
+		t.Error("a failed lookup resumes")
+	}
+}

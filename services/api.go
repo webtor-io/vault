@@ -279,6 +279,39 @@ func (s *Api) ExportResourceContent(ctx context.Context, c *Claims, infohash str
 	return
 }
 
+// LinkSource is what rest-api's GET /resource/<id> tells of a link resource's
+// source that the worker needs: its LinkInfo, of which the pinned rest-api
+// module has no copy.
+type LinkSource struct {
+	Kind   string `json:"kind"`   // direct: a file served by its address; clip: a clip of a platform's post
+	Strong bool   `json:"strong"` // a strong ETag pins the version (else Last-Modified does)
+}
+
+// LinkSource reads a link resource's source. An answer without a link is an
+// error: the source is unknown.
+func (s *Api) LinkSource(ctx context.Context, c *Claims, id string) (LinkSource, error) {
+	var r struct {
+		Link *LinkSource `json:"link"`
+	}
+	if err := s.doRequest(ctx, c, s.url+"/resource/"+id, "GET", nil, &r); err != nil {
+		return LinkSource{}, err
+	}
+	if r.Link == nil {
+		return LinkSource{}, errors.New("rest-api answered no link for a link resource")
+	}
+	return *r.Link, nil
+}
+
+// linkResumable reports whether a link's broken download may resume with a
+// Range request from the stored offset. A link has no piece hashes to check the
+// joined bytes against, so only a source pinned to one version resumes: a
+// direct file (Last-Modified or a strong ETag pins it) or a strong ETag. A clip
+// without one may answer the Range request from another encode. An unknown
+// source (a failed lookup, no link, a kind this code does not know) does not.
+func linkResumable(l LinkSource, err error) bool {
+	return err == nil && (l.Kind == "direct" || l.Strong)
+}
+
 func (s *Api) Download(ctx context.Context, u string) (io.ReadCloser, error) {
 	return s.DownloadWithRange(ctx, u, 0, -1)
 }
