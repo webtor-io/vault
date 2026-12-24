@@ -1113,7 +1113,7 @@ func TestDelete_StoreQueuedDuringDeletionWins(t *testing.T) {
 	e.s3.afterDelete = func(string) {
 		if !queued {
 			queued = true
-			if _, err := ResourceQueueForStoring(context.Background(), e.db, "ih", nil); err != nil {
+			if _, err := ResourceQueueForStoring(context.Background(), e.db, "ih", nil, false); err != nil {
 				t.Error(err)
 			}
 		}
@@ -1147,7 +1147,7 @@ func TestDelete_RowGoneMeanwhileIsDone(t *testing.T) {
 	e.s3.afterDelete = func(string) {
 		if !gone {
 			gone = true
-			if _, err := ResourceQueueForStoring(context.Background(), e.db, "ih", nil); err != nil {
+			if _, err := ResourceQueueForStoring(context.Background(), e.db, "ih", nil, false); err != nil {
 				t.Error(err)
 			}
 			if _, err := ResourceQueueForDeletion(context.Background(), e.db, "ih"); err != nil {

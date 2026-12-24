@@ -78,6 +78,7 @@ type Worker struct {
 	s3              *cs.S3Client
 	nwrks           int
 	nfresh          int
+	lowMax          int
 	api             *Api
 	bucket          string
 	concur          int
@@ -92,6 +93,7 @@ type Worker struct {
 const (
 	workerCountFlag          = "workers"
 	freshWorkerCountFlag     = "fresh-workers"
+	lowPriorityMaxFlag       = "low-priority-max"
 	awsBucketFlag            = "aws-bucket"
 	awsUploadConcurrencyFlag = "aws-upload-concurrency"
 	awsUploadPartSizeFlag    = "aws-upload-part-size"
@@ -112,6 +114,12 @@ func RegisterWorkerFlags(f []cli.Flag) []cli.Flag {
 			Name:   freshWorkerCountFlag,
 			Usage:  "extra claim loops that take only new work (a first store or delete attempt), so it does not wait behind retries",
 			EnvVar: "FRESH_WORKERS",
+		},
+		cli.IntFlag{
+			Name:   lowPriorityMaxFlag,
+			Usage:  "low-priority transfers running at once over all pods, in general loops only",
+			Value:  6,
+			EnvVar: "LOW_PRIORITY_MAX",
 		},
 		cli.StringFlag{
 			Name:   awsBucketFlag,
@@ -161,6 +169,7 @@ func NewWorker(c *cli.Context, pgc *cs.PG, s3 *cs.S3Client, api *Api, nt *cs.NAT
 		s3:              s3,
 		nwrks:           c.Int(workerCountFlag),
 		nfresh:          c.Int(freshWorkerCountFlag),
+		lowMax:          c.Int(lowPriorityMaxFlag),
 		api:             api,
 		bucket:          c.String(awsBucketFlag),
 		concur:          c.Int(awsUploadConcurrencyFlag),
@@ -180,6 +189,10 @@ func NewWorker(c *cli.Context, pgc *cs.PG, s3 *cs.S3Client, api *Api, nt *cs.NAT
 // one resource, process it, repeat, and sleep claimIdleSleep when the
 // queue is empty.
 func (s *Worker) Serve() error {
+	// At 0 every low-priority copy would wait for ever.
+	if s.lowMax < 1 {
+		return errors.Errorf("%s must be at least 1, got %d", lowPriorityMaxFlag, s.lowMax)
+	}
 	db := s.pg.Get()
 	if db == nil {
 		return errors.New("db is not configured")
@@ -203,7 +216,8 @@ func (s *Worker) Serve() error {
 	if s.nfresh < 0 {
 		return errors.Errorf("%s must not be negative, got %d", freshWorkerCountFlag, s.nfresh)
 	}
-	log.WithField("workers", s.nwrks).WithField("fresh_workers", s.nfresh).Info("Worker started")
+	log.WithField("workers", s.nwrks).WithField("fresh_workers", s.nfresh).
+		WithField("low_priority_max", s.lowMax).Info("Worker started")
 	for i := 0; i < s.nwrks; i++ {
 		s.wg.Add(1)
 		workerID := fmt.Sprintf("%s#%d", s.workerBase, i)
@@ -290,6 +304,11 @@ func (s *Worker) claimLoop(workerID string, freshOnly bool) {
 // stopped or died -- storing/deleting with the lease gone and claimed_by
 // still naming a fresh loop (Close keeps it). Retries stay with the
 // general loops.
+//
+// A low-priority store (a free copy) is left to the general loops, and they
+// take one only while fewer than lowMax are running over all pods. The order
+// does not change: the general loops always have retries to run, and "after
+// everything else" would mean never. Deletions are not held back.
 func (s *Worker) tryClaim(ctx context.Context, db *pg.DB, workerID string, freshOnly bool) (*Resource, error) {
 	var res Resource
 	eligible := fmt.Sprintf(`status IN (%d, %d)
@@ -306,6 +325,14 @@ func (s *Worker) tryClaim(ctx context.Context, db *pg.DB, workerID string, fresh
 			StatusStoring, StatusDeleting,
 		)
 	}
+	low := fmt.Sprintf("low_priority AND status IN (%d, %d, %d)", StatusQueuedForStoring, StatusStoring, StatusStoreError)
+	held := "NOT (" + low + ")"
+	if !freshOnly {
+		// ponytail: soft cap, two loops claiming at once can both see lowMax-1
+		// and go one over; an advisory lock if it ever matters.
+		held += fmt.Sprintf(" OR (SELECT count(*) FROM resource WHERE low_priority AND status = %d AND claim_expires_at > now()) < %d",
+			StatusStoring, s.lowMax)
+	}
 	// The subquery picks one eligible row, and the outer UPDATE takes the
 	// lease and flips status. RETURNING gives us the full updated row.
 	subquery := fmt.Sprintf(`
@@ -314,6 +341,7 @@ func (s *Worker) tryClaim(ctx context.Context, db *pg.DB, workerID string, fresh
 		  AND (
 		    %s
 		  )
+		  AND (%s)
 		  %s
 		ORDER BY
 		  CASE WHEN status IN (%d, %d) THEN 0 WHEN status IN (%d, %d) THEN 1 ELSE 2 END,
@@ -322,6 +350,7 @@ func (s *Worker) tryClaim(ctx context.Context, db *pg.DB, workerID string, fresh
 		FOR UPDATE SKIP LOCKED
 	`,
 		eligible,
+		held,
 		s.debugResourceIDClause(),
 		StatusQueuedForStoring, StatusQueuedForDeletion,
 		StatusStoring, StatusDeleting,
@@ -709,7 +738,7 @@ func (s *Worker) handleStore(ctx context.Context, db *pg.DB, id string) (err err
 			log.WithFields(log.Fields{"id": id, "path": item.PathStr, "kind": ls.Kind, "strong": ls.Strong}).
 				Info("link not pinned to a version: storing without resume")
 		}
-		f, err := s.storeFile(ctx, cla, id, item, totalStored, mi, prevFiles, src, resume)
+		f, err := s.storeFile(ctx, cla, id, item, totalStored, row.LowPriority, mi, prevFiles, src, resume)
 		if err != nil {
 			return errors.Wrap(err, "failed to store file")
 		}
@@ -1145,7 +1174,7 @@ type startOverError struct{ error }
 // storeFile uploads one file. Without resume, an upload left by an earlier
 // attempt is dropped and a break mid-file starts the file over, so the object
 // holds the bytes of one response.
-func (s *Worker) storeFile(ctx context.Context, cla *Claims, id string, item ra.ListItem, totalStored int64, mi *metainfo.Info, prevFiles []prevFileInfo, src sourceFetcher, resume bool) (*File, error) {
+func (s *Worker) storeFile(ctx context.Context, cla *Claims, id string, item ra.ListItem, totalStored int64, low bool, mi *metainfo.Info, prevFiles []prevFileInfo, src sourceFetcher, resume bool) (*File, error) {
 
 	if s.bucket == "" {
 		return nil, errors.New("s3 bucket is not configured")
@@ -1281,7 +1310,7 @@ func (s *Worker) storeFile(ctx context.Context, cla *Claims, id string, item ra.
 	// file's edges.
 	if links.Is(id) {
 		hash = linkObjectKey(id, item.PathStr)
-	} else if hash, err = s.generateFileHash(ctx, item, ei); err != nil {
+	} else if hash, err = s.generateFileHash(ctx, item, ei, hashTimeout(low, totalStored)); err != nil {
 		return nil, errors.Wrap(err, "failed to generate file hash")
 	}
 	log.WithField("hash", hash).Debug("generated hash")
@@ -1893,8 +1922,19 @@ func contentTypeForPath(path string) string {
 	return "application/octet-stream"
 }
 
-func (s *Worker) generateFileHash(ctx context.Context, item ra.ListItem, ei *ra.ExportResponse) (string, error) {
-	dctx, dcancel := context.WithTimeout(ctx, 20*time.Minute)
+// hashTimeout is how long a file's edges are waited for. A low-priority copy
+// that has nothing stored yet gives its loop back sooner: a torrent with no
+// sources would hold one of lowMax for all of it, and the retry comes by
+// itself. With a file stored the torrent is alive, only slow.
+func hashTimeout(low bool, totalStored int64) time.Duration {
+	if low && totalStored == 0 {
+		return 5 * time.Minute
+	}
+	return 20 * time.Minute
+}
+
+func (s *Worker) generateFileHash(ctx context.Context, item ra.ListItem, ei *ra.ExportResponse, timeout time.Duration) (string, error) {
+	dctx, dcancel := context.WithTimeout(ctx, timeout)
 	defer dcancel()
 	u := ei.ExportItems["download"].URL
 	size := item.Size

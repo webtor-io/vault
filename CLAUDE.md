@@ -58,9 +58,9 @@ The `serve` command initializes all components in order: PG connection → migra
 
 ## Database
 
-PostgreSQL with auto-migrations via `go-pg/migrations`. Migration files in `migrations/` (9 migrations).
+PostgreSQL with auto-migrations via `go-pg/migrations`. Migration files in `migrations/` (10 migrations).
 
-Core tables: `resource` (status, sizes, timestamps, pledgers' `uids`), `file` (hash-based PK, dedup), `resource_file` (junction with path), `log` (operation audit trail).
+Core tables: `resource` (status, sizes, timestamps, pledgers' `uids`, `low_priority`), `file` (hash-based PK, dedup), `resource_file` (junction with path), `log` (operation audit trail).
 
 ## Configuration
 
@@ -69,7 +69,7 @@ All config via CLI flags or environment variables (urfave/cli). Key groups:
 - **Web:** `WEB_HOST`, `WEB_PORT` (default 8080), `S3_CACHE_URL` (when set, `/webseed` GET redirects through s3-cache instead of presigned S3; empty = legacy presigned path, rollback is a single env unset)
 - **PostgreSQL:** `PG_HOST`, `PG_PORT`, `PG_USER`, `PG_PASSWORD`, `PG_DB`
 - **S3:** `S3_ENDPOINT`/`AWS_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY`/`AWS_ACCESS_KEY_ID`, `S3_SECRET_KEY`/`AWS_SECRET_ACCESS_KEY`
-- **Worker:** `WORKERS` (default 10), `FRESH_WORKERS` (default 0: extra claim loops, lease owner `<host>#f<i>`, that take only new work — queued rows and first attempts a fresh loop was running when its pod stopped — so a new pledge does not wait behind retries), `AWS_UPLOAD_CONCURRENCY` (default 1), `AWS_UPLOAD_PART_SIZE` (default 50MB), `RESOURCE_ID` (debug single resource)
+- **Worker:** `WORKERS` (default 10), `FRESH_WORKERS` (default 0: extra claim loops, lease owner `<host>#f<i>`, that take only new work — queued rows and first attempts a fresh loop was running when its pod stopped — so a new pledge does not wait behind retries), `LOW_PRIORITY_MAX` (default 6, at least 1: transfers with `resource.low_priority` running at once over all pods, in general loops only; such a transfer with nothing stored yet waits 5 minutes for a file's edges instead of 20), `AWS_UPLOAD_CONCURRENCY` (default 1), `AWS_UPLOAD_PART_SIZE` (default 50MB), `RESOURCE_ID` (debug single resource)
 - **Mod:** `MOD_PORT` (default 0: off) — the listener of thp's `~v` mod. Not `VAULT_MOD_PORT`: a Service named `vault-mod` sets that one to `tcp://…`
 - **torrent-store:** `TORRENT_STORE_SERVICE_HOST`, `TORRENT_STORE_SERVICE_PORT` (default 50051) — the verdict of the `~v` mod; unset, the mod passes every link and torrent to its source
 - **REST API:** `REST_API_SERVICE_HOST`, `REST_API_SERVICE_PORT`, `REST_API_SECURE`, `WEBTOR_API_KEY`, `WEBTOR_API_SECRET`

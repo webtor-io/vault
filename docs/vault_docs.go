@@ -56,7 +56,7 @@ const docTemplatevault = `{
                 }
             },
             "put": {
-                "description": "Creates the resource if missing or marks it queued for processing. A non-empty uids replaces the pledgers' uids; no body or an empty list leaves them",
+                "description": "Creates the resource if missing or marks it queued for processing. A non-empty uids replaces the pledgers' uids; no body or an empty list leaves them. low_priority marks a new resource; on an existing one a request without it raises the priority and one with it changes nothing",
                 "consumes": [
                     "application/json"
                 ],
@@ -73,7 +73,7 @@ const docTemplatevault = `{
                         "required": true
                     },
                     {
-                        "description": "Pledgers' uids",
+                        "description": "Pledgers' uids and the priority",
                         "name": "body",
                         "in": "body",
                         "schema": {
@@ -346,6 +346,10 @@ const docTemplatevault = `{
                 "error": {
                     "type": "string"
                 },
+                "low_priority": {
+                    "description": "A free copy (migration 10): its transfer takes a general loop only\nunder LOW_PRIORITY_MAX, see tryClaim.",
+                    "type": "boolean"
+                },
                 "resource_id": {
                     "type": "string"
                 },
@@ -423,6 +427,10 @@ const docTemplatevault = `{
         "services.UIDsRequest": {
             "type": "object",
             "properties": {
+                "low_priority": {
+                    "description": "PUT /resource only: a free copy, stored in at most LOW_PRIORITY_MAX loops.",
+                    "type": "boolean"
+                },
                 "uids": {
                     "type": "array",
                     "items": {

@@ -132,3 +132,44 @@ func TestPutResourceBody(t *testing.T) {
 		}
 	})
 }
+
+// low_priority of PUT /resource marks a new row; an existing one is raised by
+// a plain request and never lowered by a low one, whatever its status.
+func TestPutResourceLowPriority(t *testing.T) {
+	w, db := testWeb(t)
+	const low = `{"low_priority":true}`
+	for _, tc := range []struct {
+		id     string
+		status int // of the row before; -1: none
+		was    bool
+		body   string
+		want   bool
+	}{
+		{"new-low", -1, false, low, true},
+		{"new-uids-low", -1, false, `{"uids":["` + uid0 + `"],"low_priority":true}`, true},
+		{"new", -1, false, ``, false},
+		{"queued-raised", 0, true, ``, false},
+		{"storing-raised-uids", 1, true, `{"uids":["` + uid0 + `"]}`, false},
+		{"queued-stays-low", 0, true, low, true},
+		{"queued-not-lowered", 0, false, low, false},
+		{"error-raised", 3, true, ``, false},
+		{"error-stays-low", 3, true, low, true},
+		{"error-not-lowered", 3, false, low, false},
+	} {
+		if tc.status >= 0 {
+			if _, err := db.Exec(`INSERT INTO resource (resource_id, status, low_priority) VALUES (?, ?, ?)`, tc.id, tc.status, tc.was); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if code := put(t, w.router(), "/resource/"+tc.id, tc.body); code != http.StatusAccepted {
+			t.Fatalf("%s: status %d, want 202", tc.id, code)
+		}
+		r, err := ResourceGetByID(context.Background(), db, tc.id)
+		if err != nil || r == nil || r.LowPriority != tc.want {
+			t.Errorf("%s: got %+v (%v), want low_priority %v", tc.id, r, err, tc.want)
+		}
+		if uids := strings.Contains(tc.body, uid0); r != nil && uids != slices.Equal(r.UIDs, []string{uid0}) {
+			t.Errorf("%s: uids %v", tc.id, r.UIDs)
+		}
+	}
+}

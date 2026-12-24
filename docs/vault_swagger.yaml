@@ -20,6 +20,11 @@ definitions:
         type: string
       error:
         type: string
+      low_priority:
+        description: |-
+          A free copy (migration 10): its transfer takes a general loop only
+          under LOW_PRIORITY_MAX, see tryClaim.
+        type: boolean
       resource_id:
         type: string
       status:
@@ -77,6 +82,10 @@ definitions:
     - StatusDeleteError
   services.UIDsRequest:
     properties:
+      low_priority:
+        description: 'PUT /resource only: a free copy, stored in at most LOW_PRIORITY_MAX
+          loops.'
+        type: boolean
       uids:
         items:
           type: string
@@ -139,14 +148,15 @@ paths:
       - application/json
       description: Creates the resource if missing or marks it queued for processing.
         A non-empty uids replaces the pledgers' uids; no body or an empty list leaves
-        them
+        them. low_priority marks a new resource; on an existing one a request without
+        it raises the priority and one with it changes nothing
       parameters:
       - description: Resource ID
         in: path
         name: id
         required: true
         type: string
-      - description: Pledgers' uids
+      - description: Pledgers' uids and the priority
         in: body
         name: body
         schema:

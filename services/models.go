@@ -88,6 +88,10 @@ type Resource struct {
 	// NULL: no pledgers.
 	UIDs []string `json:"uids,omitempty" pg:"uids,array"`
 
+	// A free copy (migration 10): its transfer takes a general loop only
+	// under LOW_PRIORITY_MAX, see tryClaim.
+	LowPriority bool `json:"low_priority" pg:"low_priority,use_zero"`
+
 	// Relations
 	// All resource<->file links for this resource. Use with Relation("ResourceFiles") or
 	// Relation("ResourceFiles.File") to also load referenced files.
@@ -201,7 +205,9 @@ func APILogWrite(ctx context.Context, db *pg.DB, resourceID string, operationTyp
 
 // ResourceQueueForStoring inserts a new resource with queued status or updates existing to queued.
 // A non-empty uids replaces the pledgers' uids whatever the status; an empty one leaves them.
-func ResourceQueueForStoring(ctx context.Context, db *pg.DB, id string, uids []string) (*Resource, error) {
+// low is taken by a new row only: on an existing one a plain request raises
+// the priority, and a low one never lowers what somebody paid for.
+func ResourceQueueForStoring(ctx context.Context, db *pg.DB, id string, uids []string, low bool) (*Resource, error) {
 	res := &Resource{ID: id, Status: StatusQueuedForStoring}
 	err := db.Model(res).
 		Context(ctx).
@@ -214,10 +220,17 @@ func ResourceQueueForStoring(ctx context.Context, db *pg.DB, id string, uids []s
 		if len(uids) > 0 {
 			res.UIDs = uids
 		}
+		res.LowPriority = low
 		if _, err = db.Model(res).Context(ctx).Insert(); err != nil {
 			return nil, err
 		}
 		return res, nil
+	}
+	if res.LowPriority && !low {
+		res.LowPriority = false
+		if _, err = db.Model(res).Context(ctx).Column("low_priority").WherePK().Update(); err != nil {
+			return nil, err
+		}
 	}
 	if res.Status == StatusQueuedForStoring || res.Status == StatusStoring || res.Status == StatusStored {
 		if len(uids) == 0 {
