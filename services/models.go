@@ -63,7 +63,7 @@ type ErrorResponse struct {
 }
 
 // Resource represents a stored object composed from one or more files.
-// DB mapping is aligned with migrations/1_init.*, 8_resource_claim.* and 9_resource_uids.*
+// DB mapping is aligned with migrations/1_init.*, 8_resource_claim.*, 9_resource_uids.* and 10_resource_low_priority.*
 type Resource struct {
 	// go-pg table name
 	tableName struct{} `pg:"resource,discard_unknown_columns"`
@@ -87,6 +87,10 @@ type Resource struct {
 	// Pledgers' uids (migration 9) in the order the worker tries them.
 	// NULL: no pledgers.
 	UIDs []string `json:"uids,omitempty" pg:"uids,array"`
+
+	// A free copy (migration 10): its transfer takes a general loop only
+	// under LOW_PRIORITY_MAX, see tryClaim.
+	LowPriority bool `json:"low_priority" pg:"low_priority,use_zero"`
 
 	// Relations
 	// All resource<->file links for this resource. Use with Relation("ResourceFiles") or
@@ -201,7 +205,10 @@ func APILogWrite(ctx context.Context, db *pg.DB, resourceID string, operationTyp
 
 // ResourceQueueForStoring inserts a new resource with queued status or updates existing to queued.
 // A non-empty uids replaces the pledgers' uids whatever the status; an empty one leaves them.
-func ResourceQueueForStoring(ctx context.Context, db *pg.DB, id string, uids []string) (*Resource, error) {
+// low is taken by a new row and by one on its way out, which nobody pays for
+// any more; on any other a plain request raises the priority, and a low one
+// never lowers what somebody paid for.
+func ResourceQueueForStoring(ctx context.Context, db *pg.DB, id string, uids []string, low bool) (*Resource, error) {
 	res := &Resource{ID: id, Status: StatusQueuedForStoring}
 	err := db.Model(res).
 		Context(ctx).
@@ -214,10 +221,18 @@ func ResourceQueueForStoring(ctx context.Context, db *pg.DB, id string, uids []s
 		if len(uids) > 0 {
 			res.UIDs = uids
 		}
+		res.LowPriority = low
 		if _, err = db.Model(res).Context(ctx).Insert(); err != nil {
 			return nil, err
 		}
 		return res, nil
+	}
+	leaving := res.Status == StatusQueuedForDeletion || res.Status == StatusDeleting || res.Status == StatusDeleteError
+	if res.LowPriority != low && (leaving || !low) {
+		res.LowPriority = low
+		if _, err = db.Model(res).Context(ctx).Column("low_priority").WherePK().Update(); err != nil {
+			return nil, err
+		}
 	}
 	if res.Status == StatusQueuedForStoring || res.Status == StatusStoring || res.Status == StatusStored {
 		if len(uids) == 0 {

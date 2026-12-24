@@ -105,7 +105,7 @@ func TestFacts_PutStoredIsNoop(t *testing.T) {
 	if _, err := db.Exec(`INSERT INTO resource (resource_id, status) VALUES ('up', 2)`); err != nil {
 		t.Fatal(err)
 	}
-	res, err := ResourceQueueForStoring(ctx, db, "up", nil)
+	res, err := ResourceQueueForStoring(ctx, db, "up", nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}

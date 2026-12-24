@@ -35,15 +35,15 @@ func TestPutUIDsKeepsStatus(t *testing.T) {
 	w, db := testWeb(t)
 	for st := StatusQueuedForStoring; st <= StatusDeleteError; st++ {
 		id := "r" + strconv.Itoa(int(st))
-		if _, err := db.Exec(`INSERT INTO resource (resource_id, status) VALUES (?, ?)`, id, st); err != nil {
+		if _, err := db.Exec(`INSERT INTO resource (resource_id, status, low_priority) VALUES (?, ?, true)`, id, st); err != nil {
 			t.Fatal(err)
 		}
 		if code := put(t, w.router(), "/resource/"+id+"/uids", `{"uids":["`+uid1+`","`+uid0+`"]}`); code != http.StatusOK {
 			t.Fatalf("%s: status %d", st, code)
 		}
 		r, err := ResourceGetByID(context.Background(), db, id)
-		if err != nil || r.Status != st || !slices.Equal(r.UIDs, []string{uid1, uid0}) {
-			t.Fatalf("%s: got %+v (%v), want status kept and uids [uid1 uid0] in order", st, r, err)
+		if err != nil || r.Status != st || !r.LowPriority || !slices.Equal(r.UIDs, []string{uid1, uid0}) {
+			t.Fatalf("%s: got %+v (%v), want status and low_priority kept and uids [uid1 uid0] in order", st, r, err)
 		}
 	}
 }
@@ -131,4 +131,66 @@ func TestPutResourceBody(t *testing.T) {
 			t.Fatalf("got %+v (%v), want no row", r, err)
 		}
 	})
+}
+
+// low_priority of PUT /resource marks a new row and one being deleted; any
+// other is raised by a plain request and never lowered by a low one.
+func TestPutResourceLowPriority(t *testing.T) {
+	w, db := testWeb(t)
+	const low = `{"low_priority":true}`
+	for _, tc := range []struct {
+		id     string
+		status int // of the row before; -1: none
+		was    bool
+		body   string
+		want   bool
+	}{
+		{"new-low", -1, false, low, true},
+		{"new-uids-low", -1, false, `{"uids":["` + uid0 + `"],"low_priority":true}`, true},
+		{"new", -1, false, ``, false},
+		{"queued-raised", 0, true, ``, false},
+		{"storing-raised-uids", 1, true, `{"uids":["` + uid0 + `"]}`, false},
+		{"queued-stays-low", 0, true, low, true},
+		{"queued-not-lowered", 0, false, low, false},
+		{"error-raised", 3, true, ``, false},
+		{"error-stays-low", 3, true, low, true},
+		{"error-not-lowered", 3, false, low, false},
+		{"stored-raised", 2, true, ``, false},
+		{"stored-not-lowered", 2, false, low, false},
+		{"leaving-low", 4, false, low, true},
+		{"deleting-low", 5, false, low, true},
+		{"delete-error-low", 6, false, low, true},
+		{"deleting-raised", 5, true, ``, false},
+	} {
+		if tc.status >= 0 {
+			if _, err := db.Exec(`INSERT INTO resource (resource_id, status, low_priority) VALUES (?, ?, ?)`, tc.id, tc.status, tc.was); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if code := put(t, w.router(), "/resource/"+tc.id, tc.body); code != http.StatusAccepted {
+			t.Fatalf("%s: status %d, want 202", tc.id, code)
+		}
+		r, err := ResourceGetByID(context.Background(), db, tc.id)
+		if err != nil || r == nil || r.LowPriority != tc.want {
+			t.Errorf("%s: got %+v (%v), want low_priority %v", tc.id, r, err, tc.want)
+		}
+		if uids := strings.Contains(tc.body, uid0); r != nil && uids != slices.Equal(r.UIDs, []string{uid0}) {
+			t.Errorf("%s: uids %v", tc.id, r.UIDs)
+		}
+	}
+}
+
+// The client raises a copy by what GET says of it.
+func TestGetResourceShowsLowPriority(t *testing.T) {
+	w, db := testWeb(t)
+	if _, err := db.Exec(`INSERT INTO resource (resource_id, status, low_priority) VALUES ('low', 0, true), ('paid', 0, false)`); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]string{"low": `"low_priority":true`, "paid": `"low_priority":false`} {
+		rec := httptest.NewRecorder()
+		w.router().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/resource/"+id, nil))
+		if !strings.Contains(rec.Body.String(), want) {
+			t.Errorf("%s: %s, want %s", id, rec.Body, want)
+		}
+	}
 }

@@ -9,7 +9,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/go-pg/pg/v10"
 )
@@ -70,9 +72,14 @@ func seedClaimRows(t *testing.T, db *pg.DB) {
 
 func claimAll(t *testing.T, db *pg.DB, workerID string, freshOnly bool) []string {
 	t.Helper()
+	return claimAllWith(t, db, &Worker{}, workerID, freshOnly)
+}
+
+func claimAllWith(t *testing.T, db *pg.DB, w *Worker, workerID string, freshOnly bool) []string {
+	t.Helper()
 	var got []string
 	for {
-		res, err := (&Worker{}).tryClaim(context.Background(), db, workerID, freshOnly)
+		res, err := w.tryClaim(context.Background(), db, workerID, freshOnly)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -108,6 +115,96 @@ func TestTryClaimFreshOnly(t *testing.T) {
 			t.Errorf("general claimed after fresh %q, want %q", got, want)
 		}
 	})
+}
+
+// A free copy's transfer waits for a general loop and never takes more than
+// lowMax of them: the fresh ones are for paid work. Deletions are not held
+// back, nor is a copy raised by a plain request.
+func TestTryClaimLowPriority(t *testing.T) {
+	db := testDB(t)
+	exec := func(q string) {
+		t.Helper()
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := func(when string, got []string, want string) {
+		t.Helper()
+		if s := strings.Join(got, " "); s != want {
+			t.Errorf("%s: claimed %q, want %q", when, s, want)
+		}
+	}
+	seed := func() {
+		exec(`TRUNCATE resource CASCADE`)
+		exec(`INSERT INTO resource (resource_id, status, low_priority, updated_at, claimed_by) VALUES
+			('paid', 0, false, now(), NULL),
+			('low-a', 0, true, now() - interval '3 hours', NULL),
+			('low-b', 3, true, now() - interval '2 hours', NULL),
+			('low-cut', 1, true, now() - interval '1 hour', 'pod#f1'),
+			('low-delete', 4, true, now(), NULL)`)
+	}
+	w := &Worker{lowMax: 1}
+	seed()
+	want("fresh loops", claimAllWith(t, db, w, "pod#f0", true), "low-delete paid")
+
+	seed()
+	want("general loops, one was cut short", claimAllWith(t, db, w, "pod#0", false), "low-cut low-delete paid")
+	exec(`UPDATE resource SET claim_expires_at = now() - interval '1 second' WHERE resource_id = 'low-cut'`)
+	want("its holder died", claimAllWith(t, db, w, "pod#0", false), "low-cut")
+	exec(`UPDATE resource SET status = 2, claim_expires_at = NULL WHERE resource_id = 'low-cut'`)
+	want("a place is free", claimAllWith(t, db, w, "pod#0", false), "low-a")
+	if _, err := ResourceQueueForStoring(context.Background(), db, "low-b", nil, false); err != nil {
+		t.Fatal(err)
+	}
+	want("raised", claimAllWith(t, db, w, "pod#0", false), "low-b")
+
+	exec(`UPDATE resource SET status = 0, claim_expires_at = NULL, low_priority = true WHERE resource_id = 'low-b'`)
+	want("no place left", claimAllWith(t, db, w, "pod#0", false), "")
+	want("debug takes the one asked for", claimAllWith(t, db, &Worker{lowMax: 1, resourceID: "low-b"}, "pod#0", false), "low-b")
+}
+
+// The loops of one pod claiming together stay under the cap.
+func TestTryClaimLowPriorityTogether(t *testing.T) {
+	db := testDB(t)
+	if _, err := db.Exec(`INSERT INTO resource (resource_id, status, low_priority) SELECT 'low-' || n, 0, true FROM generate_series(1, 40) n`); err != nil {
+		t.Fatal(err)
+	}
+	w := &Worker{lowMax: 2}
+	var wg sync.WaitGroup
+	for i := range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := w.tryClaim(context.Background(), db, "pod#"+strconv.Itoa(i), false); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	if n, err := db.Model((*Resource)(nil)).Where("status = ?", StatusStoring).Count(); err != nil || n != 2 {
+		t.Errorf("%d claimed (%v), want 2", n, err)
+	}
+}
+
+func TestHashTimeout(t *testing.T) {
+	for _, c := range []struct {
+		low    bool
+		stored int64
+		want   time.Duration
+	}{{false, 0, 20 * time.Minute}, {false, 1, 20 * time.Minute}, {true, 0, 5 * time.Minute}, {true, 1, 20 * time.Minute}} {
+		if got := hashTimeout(c.low, c.stored); got != c.want {
+			t.Errorf("hashTimeout(%v, %d) = %v, want %v", c.low, c.stored, got, c.want)
+		}
+	}
+}
+
+// A cap of 0 would leave every free copy queued for good: refused at start,
+// before the database is touched.
+func TestServeRefusesLowPriorityMaxBelowOne(t *testing.T) {
+	err := (&Worker{}).Serve()
+	if err == nil || !strings.Contains(err.Error(), "low-priority-max must be at least 1") {
+		t.Fatalf("err = %v", err)
+	}
 }
 
 // A job cut short by shutdown stays storing, its lease left for Close to

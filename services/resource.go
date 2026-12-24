@@ -15,41 +15,42 @@ import (
 // tries them.
 type UIDsRequest struct {
 	UIDs []string `json:"uids"`
+	// PUT /resource only: a free copy, stored in at most LOW_PRIORITY_MAX loops.
+	LowPriority bool `json:"low_priority,omitempty"`
 }
 
 var uidRe = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
 // parseUIDs reads a UIDsRequest. An empty body is not present; {}, null and
 // [] are present and empty.
-func parseUIDs(body io.Reader) (uids []string, present bool, err error) {
+func parseUIDs(body io.Reader) (req UIDsRequest, present bool, err error) {
 	b, err := io.ReadAll(body)
 	if err != nil {
-		return nil, false, errors.Wrap(err, "failed to read body")
+		return UIDsRequest{}, false, errors.Wrap(err, "failed to read body")
 	}
 	if len(b) == 0 {
-		return nil, false, nil
+		return UIDsRequest{}, false, nil
 	}
-	var req UIDsRequest
 	if err := json.Unmarshal(b, &req); err != nil {
-		return nil, false, errors.Wrap(ErrBadRequest, err.Error())
+		return UIDsRequest{}, false, errors.Wrap(ErrBadRequest, err.Error())
 	}
 	for i, u := range req.UIDs {
 		if !uidRe.MatchString(u) {
 			// The index, not the value: uids stay out of the logs.
-			return nil, false, errors.Wrapf(ErrBadRequest, "uids[%d] is not a lowercase sha1 hex", i)
+			return UIDsRequest{}, false, errors.Wrapf(ErrBadRequest, "uids[%d] is not a lowercase sha1 hex", i)
 		}
 	}
-	return req.UIDs, true, nil
+	return req, true, nil
 }
 
 // PUT /resource/{id} — queue storing of a resource (id = infohash)
 // putResource godoc
 // @Summary      Queue storing of a resource
-// @Description  Creates the resource if missing or marks it queued for processing. A non-empty uids replaces the pledgers' uids; no body or an empty list leaves them
+// @Description  Creates the resource if missing or marks it queued for processing. A non-empty uids replaces the pledgers' uids; no body or an empty list leaves them. low_priority marks a new resource; on an existing one a request without it raises the priority and one with it leaves the priority as it is, unless the resource is being deleted
 // @Tags         resource
 // @Accept       json
 // @Param        id    path      string       true   "Resource ID"
-// @Param        body  body      UIDsRequest  false  "Pledgers' uids"
+// @Param        body  body      UIDsRequest  false  "Pledgers' uids and the priority"
 // @Success      202  {object}  Resource
 // @Failure      400  {object}  ErrorResponse
 // @Failure      500  {object}  ErrorResponse
@@ -61,7 +62,7 @@ func (s *Web) putResource(c *gin.Context) {
 		_ = c.Error(errors.New("DB not configured"))
 		return
 	}
-	uids, _, err := parseUIDs(c.Request.Body)
+	req, _, err := parseUIDs(c.Request.Body)
 	if err != nil {
 		if aerr := APILogWrite(c.Request.Context(), db, id, OperationStore, http.StatusBadRequest); aerr != nil {
 			log.WithError(aerr).WithField("resource_id", id).Warn("failed to write api log")
@@ -69,7 +70,7 @@ func (s *Web) putResource(c *gin.Context) {
 		_ = c.Error(err)
 		return
 	}
-	res, err := ResourceQueueForStoring(c.Request.Context(), db, id, uids)
+	res, err := ResourceQueueForStoring(c.Request.Context(), db, id, req.UIDs, req.LowPriority)
 	if err != nil {
 		if aerr := APILogWrite(c.Request.Context(), db, id, OperationStore, http.StatusInternalServerError); aerr != nil {
 			log.WithError(aerr).WithField("resource_id", id).Warn("failed to write api log")
@@ -102,7 +103,7 @@ func (s *Web) putResourceUIDs(c *gin.Context) {
 		_ = c.Error(errors.New("DB not configured"))
 		return
 	}
-	uids, present, err := parseUIDs(c.Request.Body)
+	req, present, err := parseUIDs(c.Request.Body)
 	if err == nil && !present {
 		err = errors.Wrap(ErrBadRequest, "body with uids required")
 	}
@@ -110,7 +111,7 @@ func (s *Web) putResourceUIDs(c *gin.Context) {
 		_ = c.Error(err)
 		return
 	}
-	res, err := ResourceSetUIDs(c.Request.Context(), db, c.Param("id"), uids)
+	res, err := ResourceSetUIDs(c.Request.Context(), db, c.Param("id"), req.UIDs)
 	if err != nil {
 		_ = c.Error(err)
 		return

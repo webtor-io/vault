@@ -37,7 +37,7 @@ A broken download resumes from the stored offset. A link resource (id `a71016d62
 
 ## API (short)
 
-- PUT `/resource/{id}` — queue store, returns 202 with resource
+- PUT `/resource/{id}` — queue store, returns 202 with resource. `"low_priority": true` in the body marks a new resource as a free copy: at most `LOW_PRIORITY_MAX` (default 6) such transfers run at once, never in the `FRESH_WORKERS` loops. On an existing resource a request without it raises the priority and one with it leaves the priority as it is, unless the resource is being deleted
 - PUT `/resource/{id}/uids` — replace the pledgers' uids, status unchanged; 404 when missing
 - GET `/resource/{id}` — fetch resource or 404
 - GET `/resource/{id}/files` — a stored resource's pledgers' uids and stored files (path, size), one per path; 404 unless stored
