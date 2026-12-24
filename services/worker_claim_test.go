@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -147,15 +148,42 @@ func TestTryClaimLowPriority(t *testing.T) {
 	want("fresh loops", claimAllWith(t, db, w, "pod#f0", true), "low-delete paid")
 
 	seed()
-	want("general loops", claimAllWith(t, db, w, "pod#0", false), "low-a low-delete paid")
-	exec(`UPDATE resource SET status = 2, claim_expires_at = NULL WHERE resource_id = 'low-a'`)
-	want("a place is free", claimAllWith(t, db, w, "pod#0", false), "low-cut")
+	want("general loops, one was cut short", claimAllWith(t, db, w, "pod#0", false), "low-cut low-delete paid")
 	exec(`UPDATE resource SET claim_expires_at = now() - interval '1 second' WHERE resource_id = 'low-cut'`)
 	want("its holder died", claimAllWith(t, db, w, "pod#0", false), "low-cut")
+	exec(`UPDATE resource SET status = 2, claim_expires_at = NULL WHERE resource_id = 'low-cut'`)
+	want("a place is free", claimAllWith(t, db, w, "pod#0", false), "low-a")
 	if _, err := ResourceQueueForStoring(context.Background(), db, "low-b", nil, false); err != nil {
 		t.Fatal(err)
 	}
 	want("raised", claimAllWith(t, db, w, "pod#0", false), "low-b")
+
+	exec(`UPDATE resource SET status = 0, claim_expires_at = NULL, low_priority = true WHERE resource_id = 'low-b'`)
+	want("no place left", claimAllWith(t, db, w, "pod#0", false), "")
+	want("debug takes the one asked for", claimAllWith(t, db, &Worker{lowMax: 1, resourceID: "low-b"}, "pod#0", false), "low-b")
+}
+
+// The loops of one pod claiming together stay under the cap.
+func TestTryClaimLowPriorityTogether(t *testing.T) {
+	db := testDB(t)
+	if _, err := db.Exec(`INSERT INTO resource (resource_id, status, low_priority) SELECT 'low-' || n, 0, true FROM generate_series(1, 40) n`); err != nil {
+		t.Fatal(err)
+	}
+	w := &Worker{lowMax: 2}
+	var wg sync.WaitGroup
+	for i := range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := w.tryClaim(context.Background(), db, "pod#"+strconv.Itoa(i), false); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	if n, err := db.Model((*Resource)(nil)).Where("status = ?", StatusStoring).Count(); err != nil || n != 2 {
+		t.Errorf("%d claimed (%v), want 2", n, err)
+	}
 }
 
 func TestHashTimeout(t *testing.T) {

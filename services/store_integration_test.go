@@ -1326,3 +1326,56 @@ func TestVerifyExisting_NoPledgerRecordSkipsResource(t *testing.T) {
 		t.Fatalf("resource %+v (%v), want it left stored", r, err)
 	}
 }
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// How long a transfer may hold its loop while the torrent gives nothing: a
+// low-priority one waits less for its first file's edges and reconnects once.
+func TestStore_LowPriorityHoldsItsLoopLess(t *testing.T) {
+	fastRetries(t)
+	for _, tc := range []struct {
+		low          bool
+		first, later time.Duration // the wait for the edges of a file
+		opens        int           // of a file whose edges come and body does not
+	}{{false, 20 * time.Minute, 20 * time.Minute, 4}, {true, 5 * time.Minute, 20 * time.Minute, 2}} {
+		t.Run(fmt.Sprintf("low=%v", tc.low), func(t *testing.T) {
+			files := twoFiles()
+			info, _, _ := buildTestTorrent(t, mib, files)
+			e := newStoreEnv(t, info, files)
+			if _, err := e.db.Exec(`UPDATE resource SET low_priority = ? WHERE resource_id = 'ih'`, tc.low); err != nil {
+				t.Fatal(err)
+			}
+			waits := map[string]time.Duration{}
+			e.w.api.cl = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+				if at, ok := r.Context().Deadline(); ok && strings.HasPrefix(r.Header.Get("Range"), "bytes=0-5") {
+					waits[r.URL.Path] = time.Until(at).Round(time.Minute)
+				}
+				return http.DefaultTransport.RoundTrip(r)
+			})}
+			edge := map[string]int64{"a": int64(len(files[0].bytes)) - 500*1024, "b": int64(len(files[1].bytes)) - 500*1024}
+			e.src.cut = func(name string, start, end int64) int {
+				if name == "b" && end < 0 && start < edge["b"] {
+					return 0
+				}
+				return -1
+			}
+			if err := e.store(); err == nil {
+				t.Fatal("stored a file whose body never came")
+			}
+			if waits["/ih/a"] != tc.first || waits["/ih/b"] != tc.later {
+				t.Errorf("edges waited for %v, want %v for a and %v for b", waits, tc.first, tc.later)
+			}
+			opens := 0
+			for _, o := range e.src.opens {
+				if o == "b@0" {
+					opens++
+				}
+			}
+			if opens != tc.opens {
+				t.Errorf("b opened %d times, want %d: %v", opens, tc.opens, e.src.opens)
+			}
+		})
+	}
+}

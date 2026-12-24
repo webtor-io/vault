@@ -63,7 +63,7 @@ type ErrorResponse struct {
 }
 
 // Resource represents a stored object composed from one or more files.
-// DB mapping is aligned with migrations/1_init.*, 8_resource_claim.* and 9_resource_uids.*
+// DB mapping is aligned with migrations/1_init.*, 8_resource_claim.*, 9_resource_uids.* and 10_resource_low_priority.*
 type Resource struct {
 	// go-pg table name
 	tableName struct{} `pg:"resource,discard_unknown_columns"`
@@ -205,8 +205,9 @@ func APILogWrite(ctx context.Context, db *pg.DB, resourceID string, operationTyp
 
 // ResourceQueueForStoring inserts a new resource with queued status or updates existing to queued.
 // A non-empty uids replaces the pledgers' uids whatever the status; an empty one leaves them.
-// low is taken by a new row only: on an existing one a plain request raises
-// the priority, and a low one never lowers what somebody paid for.
+// low is taken by a new row and by one on its way out, which nobody pays for
+// any more; on any other a plain request raises the priority, and a low one
+// never lowers what somebody paid for.
 func ResourceQueueForStoring(ctx context.Context, db *pg.DB, id string, uids []string, low bool) (*Resource, error) {
 	res := &Resource{ID: id, Status: StatusQueuedForStoring}
 	err := db.Model(res).
@@ -226,8 +227,9 @@ func ResourceQueueForStoring(ctx context.Context, db *pg.DB, id string, uids []s
 		}
 		return res, nil
 	}
-	if res.LowPriority && !low {
-		res.LowPriority = false
+	leaving := res.Status == StatusQueuedForDeletion || res.Status == StatusDeleting || res.Status == StatusDeleteError
+	if res.LowPriority != low && (leaving || !low) {
+		res.LowPriority = low
 		if _, err = db.Model(res).Context(ctx).Column("low_priority").WherePK().Update(); err != nil {
 			return nil, err
 		}

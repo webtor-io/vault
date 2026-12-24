@@ -35,15 +35,15 @@ func TestPutUIDsKeepsStatus(t *testing.T) {
 	w, db := testWeb(t)
 	for st := StatusQueuedForStoring; st <= StatusDeleteError; st++ {
 		id := "r" + strconv.Itoa(int(st))
-		if _, err := db.Exec(`INSERT INTO resource (resource_id, status) VALUES (?, ?)`, id, st); err != nil {
+		if _, err := db.Exec(`INSERT INTO resource (resource_id, status, low_priority) VALUES (?, ?, true)`, id, st); err != nil {
 			t.Fatal(err)
 		}
 		if code := put(t, w.router(), "/resource/"+id+"/uids", `{"uids":["`+uid1+`","`+uid0+`"]}`); code != http.StatusOK {
 			t.Fatalf("%s: status %d", st, code)
 		}
 		r, err := ResourceGetByID(context.Background(), db, id)
-		if err != nil || r.Status != st || !slices.Equal(r.UIDs, []string{uid1, uid0}) {
-			t.Fatalf("%s: got %+v (%v), want status kept and uids [uid1 uid0] in order", st, r, err)
+		if err != nil || r.Status != st || !r.LowPriority || !slices.Equal(r.UIDs, []string{uid1, uid0}) {
+			t.Fatalf("%s: got %+v (%v), want status and low_priority kept and uids [uid1 uid0] in order", st, r, err)
 		}
 	}
 }
@@ -133,8 +133,8 @@ func TestPutResourceBody(t *testing.T) {
 	})
 }
 
-// low_priority of PUT /resource marks a new row; an existing one is raised by
-// a plain request and never lowered by a low one, whatever its status.
+// low_priority of PUT /resource marks a new row and one being deleted; any
+// other is raised by a plain request and never lowered by a low one.
 func TestPutResourceLowPriority(t *testing.T) {
 	w, db := testWeb(t)
 	const low = `{"low_priority":true}`
@@ -155,6 +155,12 @@ func TestPutResourceLowPriority(t *testing.T) {
 		{"error-raised", 3, true, ``, false},
 		{"error-stays-low", 3, true, low, true},
 		{"error-not-lowered", 3, false, low, false},
+		{"stored-raised", 2, true, ``, false},
+		{"stored-not-lowered", 2, false, low, false},
+		{"leaving-low", 4, false, low, true},
+		{"deleting-low", 5, false, low, true},
+		{"delete-error-low", 6, false, low, true},
+		{"deleting-raised", 5, true, ``, false},
 	} {
 		if tc.status >= 0 {
 			if _, err := db.Exec(`INSERT INTO resource (resource_id, status, low_priority) VALUES (?, ?, ?)`, tc.id, tc.status, tc.was); err != nil {
@@ -170,6 +176,21 @@ func TestPutResourceLowPriority(t *testing.T) {
 		}
 		if uids := strings.Contains(tc.body, uid0); r != nil && uids != slices.Equal(r.UIDs, []string{uid0}) {
 			t.Errorf("%s: uids %v", tc.id, r.UIDs)
+		}
+	}
+}
+
+// The client raises a copy by what GET says of it.
+func TestGetResourceShowsLowPriority(t *testing.T) {
+	w, db := testWeb(t)
+	if _, err := db.Exec(`INSERT INTO resource (resource_id, status, low_priority) VALUES ('low', 0, true), ('paid', 0, false)`); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]string{"low": `"low_priority":true`, "paid": `"low_priority":false`} {
+		rec := httptest.NewRecorder()
+		w.router().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/resource/"+id, nil))
+		if !strings.Contains(rec.Body.String(), want) {
+			t.Errorf("%s: %s, want %s", id, rec.Body, want)
 		}
 	}
 }

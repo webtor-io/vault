@@ -79,6 +79,7 @@ type Worker struct {
 	nwrks           int
 	nfresh          int
 	lowMax          int
+	claimMu         sync.Mutex // the general loops' claims, one at a time: see tryClaim
 	api             *Api
 	bucket          string
 	concur          int
@@ -285,7 +286,8 @@ func (s *Worker) claimLoop(workerID string, freshOnly bool) {
 //
 // Eligibility rules (mirroring the old process() time constraints but
 // expressed on top of lease):
-//   - queued_for_storing / queued_for_deletion: always eligible.
+//   - queued_for_storing / queued_for_deletion: always eligible (but for a
+//     low-priority store, below).
 //   - storing / deleting with expired (or null) lease: reclaim after crash.
 //   - store_error / delete_error: eligible after storeErrorBackoff has
 //     elapsed since the last status change (updated_at).
@@ -308,7 +310,10 @@ func (s *Worker) claimLoop(workerID string, freshOnly bool) {
 // A low-priority store (a free copy) is left to the general loops, and they
 // take one only while fewer than lowMax are running over all pods. The order
 // does not change: the general loops always have retries to run, and "after
-// everything else" would mean never. Deletions are not held back.
+// everything else" would mean never. One cut short keeps its place: queued
+// ones, first in the order, would take every place at each rollout and leave
+// it half stored. Low retries do wait until the low queue is empty.
+// Deletions are not held back.
 func (s *Worker) tryClaim(ctx context.Context, db *pg.DB, workerID string, freshOnly bool) (*Resource, error) {
 	var res Resource
 	eligible := fmt.Sprintf(`status IN (%d, %d)
@@ -325,13 +330,18 @@ func (s *Worker) tryClaim(ctx context.Context, db *pg.DB, workerID string, fresh
 			StatusStoring, StatusDeleting,
 		)
 	}
-	low := fmt.Sprintf("low_priority AND status IN (%d, %d, %d)", StatusQueuedForStoring, StatusStoring, StatusStoreError)
-	held := "NOT (" + low + ")"
-	if !freshOnly {
-		// ponytail: soft cap, two loops claiming at once can both see lowMax-1
-		// and go one over; an advisory lock if it ever matters.
-		held += fmt.Sprintf(" OR (SELECT count(*) FROM resource WHERE low_priority AND status = %d AND claim_expires_at > now()) < %d",
-			StatusStoring, s.lowMax)
+	allowed := fmt.Sprintf("NOT (low_priority AND status IN (%d, %d, %d))", StatusQueuedForStoring, StatusStoring, StatusStoreError)
+	if s.resourceID != "" {
+		allowed = "true" // debug: the one resource asked for
+	} else if !freshOnly {
+		// ponytail: soft cap, pods claiming at the same moment can each go one
+		// over (claimMu keeps the loops of one pod apart); an advisory lock if
+		// it ever matters.
+		s.claimMu.Lock()
+		defer s.claimMu.Unlock()
+		started := fmt.Sprintf("SELECT count(*) FROM resource WHERE low_priority AND status = %d", StatusStoring)
+		allowed += fmt.Sprintf(" OR (%s) < %d OR (status = %d AND (%s AND claim_expires_at > now()) < %d)",
+			started, s.lowMax, StatusStoring, started, s.lowMax)
 	}
 	// The subquery picks one eligible row, and the outer UPDATE takes the
 	// lease and flips status. RETURNING gives us the full updated row.
@@ -350,7 +360,7 @@ func (s *Worker) tryClaim(ctx context.Context, db *pg.DB, workerID string, fresh
 		FOR UPDATE SKIP LOCKED
 	`,
 		eligible,
-		held,
+		allowed,
 		s.debugResourceIDClause(),
 		StatusQueuedForStoring, StatusQueuedForDeletion,
 		StatusStoring, StatusDeleting,
@@ -1526,7 +1536,12 @@ func (s *Worker) storeFile(ctx context.Context, cla *Claims, id string, item ra.
 		}
 	}
 
-	const maxDownloadRetries = 3
+	maxDownloadRetries := 3
+	if low {
+		// One reconnect: a torrent that gives its files' edges and nothing else
+		// would hold one of lowMax for four timeouts.
+		maxDownloadRetries = 1
+	}
 	// A piece mismatch re-reads from the part holding the piece's first byte,
 	// keeping the parts before it: up to maxRewinds times for the same piece,
 	// maxRewindsTotal for the whole call (a bad source hits pieces at random).
@@ -1922,10 +1937,11 @@ func contentTypeForPath(path string) string {
 	return "application/octet-stream"
 }
 
-// hashTimeout is how long a file's edges are waited for. A low-priority copy
-// that has nothing stored yet gives its loop back sooner: a torrent with no
+// hashTimeout is how long a file's edges are waited for. Until its first
+// whole file a low-priority copy gives its loop back sooner: a torrent with no
 // sources would hold one of lowMax for all of it, and the retry comes by
-// itself. With a file stored the torrent is alive, only slow.
+// itself. With a file stored, now or by an earlier run, the torrent is taken
+// for a slow one.
 func hashTimeout(low bool, totalStored int64) time.Duration {
 	if low && totalStored == 0 {
 		return 5 * time.Minute

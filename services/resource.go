@@ -46,7 +46,7 @@ func parseUIDs(body io.Reader) (req UIDsRequest, present bool, err error) {
 // PUT /resource/{id} — queue storing of a resource (id = infohash)
 // putResource godoc
 // @Summary      Queue storing of a resource
-// @Description  Creates the resource if missing or marks it queued for processing. A non-empty uids replaces the pledgers' uids; no body or an empty list leaves them. low_priority marks a new resource; on an existing one a request without it raises the priority and one with it changes nothing
+// @Description  Creates the resource if missing or marks it queued for processing. A non-empty uids replaces the pledgers' uids; no body or an empty list leaves them. low_priority marks a new resource; on an existing one a request without it raises the priority and one with it leaves the priority as it is, unless the resource is being deleted
 // @Tags         resource
 // @Accept       json
 // @Param        id    path      string       true   "Resource ID"

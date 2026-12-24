@@ -48,7 +48,7 @@
                 }
             },
             "put": {
-                "description": "Creates the resource if missing or marks it queued for processing. A non-empty uids replaces the pledgers' uids; no body or an empty list leaves them. low_priority marks a new resource; on an existing one a request without it raises the priority and one with it changes nothing",
+                "description": "Creates the resource if missing or marks it queued for processing. A non-empty uids replaces the pledgers' uids; no body or an empty list leaves them. low_priority marks a new resource; on an existing one a request without it raises the priority and one with it leaves the priority as it is, unless the resource is being deleted",
                 "consumes": [
                     "application/json"
                 ],
