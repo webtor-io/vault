@@ -17,7 +17,7 @@ require (
 	github.com/swaggo/gin-swagger v1.6.1
 	github.com/swaggo/swag v1.16.6
 	github.com/urfave/cli v1.22.17
-	github.com/webtor-io/common-services v0.0.0-20260927094256-ddfbf24ea805
+	github.com/webtor-io/common-services v0.0.0-20261227201927-49a156b1e492
 	github.com/webtor-io/lazymap v0.0.0-20261021184726-55fd9cba3e7a
 	github.com/webtor-io/rest-api v1.0.1-0.20261127004127-bb03d3ca7f28
 	github.com/webtor-io/torrent-store v1.1.0
